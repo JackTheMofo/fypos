@@ -8,14 +8,15 @@ pub mod startup;
 
 pub use config::{
     build_icacls_reset_args, build_icacls_root_acl_args, build_takeown_args, check_allowed_program,
-    check_windows_cmdline_len, classify_protection_state, is_current_process_elevated,
-    is_symlink_or_reparse, join_windows_args, lock_down_data_dir, normalize_exe_path,
-    quote_windows_arg, register_app_user_model_id, resolve_spec_path, resolve_toast_icon_png,
-    run_elevated, AllowCheck, AllowedProgram, AllowedProgramFileStatus, Config, DaemonStatus,
-    ProtectionState, SelfCheckStatus, CONFIG_PATH, DAEMON_HEARTBEAT_STALE_SECS, DAEMON_STATUS_PATH,
-    DATA_DIR, DECOY_COMMANDS_DIR, DECOY_MANIFEST_PATH, DECOY_STATUS_PATH, DEFAULT_DECOYS_SPEC_PATH,
-    DEFAULT_WHITELIST_SPEC_PATH, EVENTS_LOG_PATH, MAX_WINDOWS_CMDLINE_CHARS, QUARANTINE_DIR,
-    SELF_CHECK_STATUS_PATH,
+    check_windows_cmdline_len, classify_protection_state, icacls_grants_standard_user_write,
+    is_current_process_elevated, is_installed_fypos_daemon_path, is_symlink_or_reparse,
+    join_windows_args, lock_down_data_dir, normalize_exe_path, quote_windows_arg,
+    register_app_user_model_id, resolve_spec_path, resolve_toast_icon_png, run_elevated,
+    validate_elevated_install_path, validate_error_file_path, AllowCheck, AllowedProgram,
+    AllowedProgramFileStatus, Config, DaemonStatus, ProtectionState, SelfCheckStatus, CONFIG_PATH,
+    DAEMON_HEARTBEAT_STALE_SECS, DAEMON_STATUS_PATH, DATA_DIR, DECOY_COMMANDS_DIR,
+    DECOY_MANIFEST_PATH, DECOY_STATUS_PATH, DEFAULT_DECOYS_SPEC_PATH, DEFAULT_WHITELIST_SPEC_PATH,
+    EVENTS_LOG_PATH, MAX_WINDOWS_CMDLINE_CHARS, QUARANTINE_DIR, SELF_CHECK_STATUS_PATH,
 };
 pub use decoys::{
     lookup_steam_path, DecoyCommand, DecoyCommandEnvelope, DecoyCommandResult, DecoyEntry,
@@ -34,10 +35,10 @@ pub use log_store::{
 };
 pub use signature::{verify_authenticode, SignatureInfo, SignatureKind};
 pub use startup::{
-    assess_suspicious_entry, diff_baselines, extract_executable_path, list_startup_backups,
-    merge_and_prune_baseline, parse_lnk_shortcut, remove_entry_from_snapshots,
-    resolve_lnk_shortcut, restore_startup_backup, save_startup_backup, scan_system_startup,
-    LnkTarget, StartupBackup, StartupBaseline, StartupDiff, StartupEntry, StartupMode,
-    StartupScanBundle, StartupSource, SuspiciousEntry, STARTUP_BACKUP_DIR, STARTUP_BASELINE_PATH,
-    STARTUP_DIFF_PATH,
+    assess_suspicious_entry, decode_task_xml_bytes, diff_baselines, extract_executable_path,
+    is_builtin_windows_task, is_trusted_fypos_task, list_startup_backups, merge_and_prune_baseline,
+    parse_lnk_shortcut, remove_entry_from_snapshots, resolve_lnk_shortcut, restore_startup_backup,
+    save_startup_backup, scan_system_startup, scan_system_startup_with_stats, LnkTarget,
+    StartupBackup, StartupBaseline, StartupDiff, StartupEntry, StartupMode, StartupScanBundle,
+    StartupSource, SuspiciousEntry, STARTUP_BACKUP_DIR, STARTUP_BASELINE_PATH, STARTUP_DIFF_PATH,
 };

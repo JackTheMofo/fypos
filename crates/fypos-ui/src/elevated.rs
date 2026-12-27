@@ -3,9 +3,10 @@
 
 use anyhow::{Context, Result};
 use fypos_core::{
-    check_windows_cmdline_len, is_symlink_or_reparse, run_elevated, sha256_hex, AlwaysAllowRequest,
-    Config, DecoyCommandEnvelope, DecoyManifest, EventRecord, StartupBaseline, StartupDiff,
-    StartupEntry, StartupScanBundle,
+    check_windows_cmdline_len, is_symlink_or_reparse, run_elevated, sha256_hex,
+    validate_elevated_install_path, validate_error_file_path, AlwaysAllowRequest, Config,
+    DecoyCommandEnvelope, DecoyManifest, EventRecord, StartupBaseline, StartupDiff, StartupEntry,
+    StartupScanBundle,
 };
 use serde::Serialize;
 use std::fs::{self, OpenOptions};
@@ -81,6 +82,8 @@ pub fn run_daemon_elevated(args: &[&str], wait: bool) -> Result<()> {
         .as_nanos();
     let err_path =
         std::env::temp_dir().join(format!("fypos-err-{}-{nonce}.txt", std::process::id()));
+    validate_error_file_path(&err_path, &std::env::temp_dir())
+        .context("failed to prepare temp error file")?;
     let err_str = err_path.to_string_lossy().to_string();
 
     let mut full_args: Vec<&str> = Vec::with_capacity(args.len() + 2);
@@ -234,10 +237,12 @@ pub fn build_schtasks_create_args(exe_path: &str) -> Vec<String> {
 }
 
 /// Install the elevated `FYPOS` scheduled task at logon via UAC.
+///
+/// Refuses to install if `fypos-daemon.exe` resides in a folder standard users can write to.
 pub fn install_task_elevated(daemon_exe_path: &str) -> Result<()> {
     let exe = Path::new(daemon_exe_path.trim());
-    if daemon_exe_path.trim().is_empty() || !exe.exists() {
-        anyhow::bail!("fypos-daemon.exe path does not exist: '{daemon_exe_path}'");
+    if let Err(reason) = validate_elevated_install_path(exe) {
+        anyhow::bail!("{reason}");
     }
     let owned_args = build_schtasks_create_args(daemon_exe_path.trim());
     let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();

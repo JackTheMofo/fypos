@@ -3,10 +3,10 @@
 
 use eframe::egui::{self, RichText, ScrollArea, Stroke};
 use fypos_core::{
-    diff_baselines, format_utc_iso_as_local, list_startup_backups, merge_and_prune_baseline,
-    remove_entry_from_snapshots, scan_system_startup, PathContext, StartupBackup, StartupBaseline,
-    StartupDiff, StartupEntry, StartupSource, STARTUP_BACKUP_DIR, STARTUP_BASELINE_PATH,
-    STARTUP_DIFF_PATH,
+    diff_baselines, format_utc_iso_as_local, is_trusted_fypos_task, list_startup_backups,
+    merge_and_prune_baseline, remove_entry_from_snapshots, scan_system_startup_with_stats,
+    PathContext, StartupBackup, StartupBaseline, StartupDiff, StartupEntry, StartupSource,
+    STARTUP_BACKUP_DIR, STARTUP_BASELINE_PATH, STARTUP_DIFF_PATH,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -97,11 +97,12 @@ impl StartupTab {
     }
 
     fn scan_now(&mut self) -> Option<AppNotice> {
-        let current = scan_system_startup(&self.path_ctx);
+        let (current, unreadable_tasks) = scan_system_startup_with_stats(&self.path_ctx);
         match &self.baseline {
             None => {
                 // Run suspicious checks against EVERY entry in the first baseline too.
-                let diff = diff_baselines(&current, &current, &self.path_ctx);
+                let mut diff = diff_baselines(&current, &current, &self.path_ctx);
+                diff.unreadable_tasks_count = unreadable_tasks;
                 let susp = diff.suspicious.len();
                 if let Err(err) = crate::elevated::save_startup_scan_elevated(&current, &diff) {
                     return Some(classify_admin_error(
@@ -131,7 +132,8 @@ impl StartupTab {
             Some(base) => {
                 // Drop removed entries from the baseline so re-adding one later counts as new & untrusted.
                 let pruned_baseline = merge_and_prune_baseline(base, &current);
-                let diff = diff_baselines(base, &pruned_baseline, &self.path_ctx);
+                let mut diff = diff_baselines(base, &pruned_baseline, &self.path_ctx);
+                diff.unreadable_tasks_count = unreadable_tasks;
                 if let Err(err) =
                     crate::elevated::save_startup_scan_elevated(&pruned_baseline, &diff)
                 {
@@ -367,6 +369,20 @@ impl StartupTab {
             RichText::new(format!("Baseline: {base_ts}   |   Last scan: {scan_ts}"))
                 .color(TEXT_MUTED),
         );
+        if let Some(unreadable) = self
+            .diff
+            .as_ref()
+            .map(|d| d.unreadable_tasks_count)
+            .filter(|&c| c > 0)
+        {
+            ui.add_space(2.0_f32);
+            ui.label(
+                RichText::new(format!(
+                    "{unreadable} scheduled task folder(s)/file(s) couldn't be read without administrator permission."
+                ))
+                .color(WARN_FG),
+            );
+        }
         ui.add_space(8.0_f32);
 
         // Search bar.
@@ -522,7 +538,9 @@ impl StartupTab {
                                                 badge(ui, "Suspicious", BAD_FG, BAD_BG);
                                             } else if is_new {
                                                 badge(ui, "New", WARN_FG, WARN_BG);
-                                            } else if row.entry.trusted {
+                                            } else if row.entry.trusted
+                                                || is_trusted_fypos_task(&row.entry)
+                                            {
                                                 badge(ui, "Trusted", OK_FG, OK_BG);
                                             }
                                             badge(
@@ -1009,7 +1027,7 @@ pub fn friendly_startup_name(raw_name: &str, exe_path: Option<&str>) -> String {
         return "Spotify".to_string();
     }
     if lower == "fypos" {
-        return "FYPOS".to_string();
+        return "FYPOS protection".to_string();
     }
 
     // Fallback: strip .lnk/.exe and trailing _<hex hash> (6+ hex chars).
@@ -1087,6 +1105,7 @@ mod tests {
             friendly_startup_name("electron.app.LM Studio", None),
             "LM Studio"
         );
+        assert_eq!(friendly_startup_name("FYPOS", None), "FYPOS protection");
     }
 
     #[test]
@@ -1139,6 +1158,7 @@ mod tests {
                 entry: flagged,
                 reasons: vec!["runs from Downloads folder".to_string()],
             }],
+            unreadable_tasks_count: 0,
         });
 
         let rows = tab.build_display_rows();
@@ -1187,6 +1207,7 @@ mod tests {
             removed: vec![removed],
             modified: vec![],
             suspicious: vec![],
+            unreadable_tasks_count: 0,
         });
 
         let rows = tab.build_display_rows();

@@ -1,12 +1,14 @@
 use fypos_core::{
     assess_suspicious_entry, build_icacls_reset_args, build_icacls_root_acl_args,
     build_takeown_args, can_always_allow_event, check_windows_cmdline_len,
-    classify_protection_state, collapse_duplicate_events, diff_baselines,
-    event_display_program_label, extract_executable_path, format_unix_local, is_unidentified_event,
-    join_windows_args, list_startup_backups, merge_and_prune_baseline, now_utc_iso8601,
-    parse_lnk_shortcut, parse_utc_iso8601, quarantine_meta_path, quote_windows_arg,
-    remove_entry_from_snapshots, restore_startup_backup, save_startup_backup, sha256_hex,
-    unresolved_frozen_event_indices, unresolved_frozen_incidents, verify_authenticode, Config,
+    classify_protection_state, collapse_duplicate_events, decode_task_xml_bytes, diff_baselines,
+    event_display_program_label, extract_executable_path, format_unix_local,
+    icacls_grants_standard_user_write, is_builtin_windows_task, is_trusted_fypos_task,
+    is_unidentified_event, join_windows_args, list_startup_backups, merge_and_prune_baseline,
+    now_utc_iso8601, parse_lnk_shortcut, parse_utc_iso8601, quarantine_meta_path,
+    quote_windows_arg, remove_entry_from_snapshots, restore_startup_backup, save_startup_backup,
+    sha256_hex, unresolved_frozen_event_indices, unresolved_frozen_incidents,
+    validate_elevated_install_path, validate_error_file_path, verify_authenticode, Config,
     DaemonStatus, DecoyCommand, DecoyCommandEnvelope, DecoyEntryStatus, DecoyManager,
     DecoyManifest, DecoySpec, DecoyStatusSnapshot, EventAction, EventRecord, LogStore, PathContext,
     PlantFileOutcome, ProtectionState, QuarantineMetadata, RemoveOutcome, StartupBaseline,
@@ -874,6 +876,105 @@ fn merge_and_prune_baseline_drops_removed_so_readd_is_new_and_untrusted() {
     assert!(b.entries.iter().all(|e| e.name != "FYPOSTest"));
     assert!(d.added.is_empty());
     assert!(d.suspicious.is_empty());
+}
+
+#[test]
+fn decode_task_xml_bytes_handles_utf16le_utf16be_and_utf8() {
+    let xml = "<Task><Actions><Exec><Command>C:\\Tools\\app.exe</Command></Exec></Actions></Task>";
+
+    // UTF-16LE with BOM.
+    let mut utf16le = vec![0xFF, 0xFE];
+    for u in xml.encode_utf16() {
+        utf16le.extend_from_slice(&u.to_le_bytes());
+    }
+    assert_eq!(decode_task_xml_bytes(&utf16le).as_deref(), Some(xml));
+
+    // UTF-16BE with BOM.
+    let mut utf16be = vec![0xFE, 0xFF];
+    for u in xml.encode_utf16() {
+        utf16be.extend_from_slice(&u.to_be_bytes());
+    }
+    assert_eq!(decode_task_xml_bytes(&utf16be).as_deref(), Some(xml));
+
+    // Plain UTF-8.
+    assert_eq!(decode_task_xml_bytes(xml.as_bytes()).as_deref(), Some(xml));
+
+    // Built-in Windows task filter.
+    assert!(is_builtin_windows_task(
+        r"Microsoft\Windows\Defrag\ScheduledDefrag"
+    ));
+    assert!(is_builtin_windows_task(
+        r"\Microsoft\Windows Defender\Windows Defender Scheduled Scan"
+    ));
+    assert!(!is_builtin_windows_task("FYPOS"));
+    assert!(!is_builtin_windows_task(r"GoogleUpdateTaskMachineCore"));
+}
+
+#[test]
+fn validate_error_file_path_allows_only_new_temp_files() {
+    let temp = TempDir::new().unwrap();
+    let fresh = temp.path().join("fypos-err-123-456.txt");
+    assert!(validate_error_file_path(&fresh, temp.path()).is_ok());
+
+    // Reject existing file (never overwrite).
+    fs::write(&fresh, b"existing").unwrap();
+    assert!(validate_error_file_path(&fresh, temp.path()).is_err());
+
+    // Reject wrong filename.
+    let bad_name = temp.path().join("other.txt");
+    assert!(validate_error_file_path(&bad_name, temp.path()).is_err());
+
+    // Reject file outside temp dir / inside subdir.
+    let sub = temp.path().join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let nested = sub.join("fypos-err-123-789.txt");
+    assert!(validate_error_file_path(&nested, temp.path()).is_err());
+}
+
+#[test]
+fn icacls_and_install_path_reject_user_writable_folders() {
+    let safe_acl = r"
+C:\Program Files\FYPOS NT AUTHORITY\SYSTEM:(I)(OI)(CI)(F)
+                       BUILTIN\Administrators:(I)(OI)(CI)(F)
+                       BUILTIN\Users:(I)(OI)(CI)(RX)
+";
+    assert!(!icacls_grants_standard_user_write(safe_acl));
+
+    let unsafe_acl = r"
+C:\Tools\FYPOS BUILTIN\Users:(OI)(CI)(M)
+               BUILTIN\Administrators:(OI)(CI)(F)
+";
+    assert!(icacls_grants_standard_user_write(unsafe_acl));
+
+    let everyone_write = r"C:\Tools Everyone:(W)";
+    assert!(icacls_grants_standard_user_write(everyone_write));
+
+    // A temp directory holding a fake fypos-daemon.exe must be rejected.
+    let temp = TempDir::new().unwrap();
+    let exe = temp.path().join("fypos-daemon.exe");
+    fs::write(&exe, b"exe").unwrap();
+    assert!(validate_elevated_install_path(&exe).is_err());
+}
+
+#[test]
+fn fypos_task_is_untrusted_outside_admin_only_install_path() {
+    let ctx = PathContext::with_env(std::collections::BTreeMap::<String, String>::new());
+    let fake_fypos_task = StartupEntry {
+        source: StartupSource::ScheduledTask,
+        name: "FYPOS".to_string(),
+        command: r#""C:\Users\Alice\Downloads\fypos-daemon.exe" --daemon"#.to_string(),
+        executable_path: Some(r"C:\Users\Alice\Downloads\fypos-daemon.exe".to_string()),
+        sha256: Some("aaaa".to_string()),
+        signature_valid: Some(false),
+        signer: None,
+        target_path: None,
+        arguments: None,
+        trusted: false,
+    };
+    assert!(!is_trusted_fypos_task(&fake_fypos_task));
+    assert!(assess_suspicious_entry(&fake_fypos_task, &ctx)
+        .iter()
+        .any(|r| r.contains("installed, admin-only fypos-daemon.exe")));
 }
 
 #[test]

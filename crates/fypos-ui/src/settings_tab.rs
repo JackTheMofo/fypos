@@ -40,6 +40,7 @@ struct TestFireStep {
 pub struct SettingsTab {
     install_state: InstallState,
     daemon_exe_path: String,
+    cached_install_path_check: (String, Result<(), String>),
     test_fire_rx: Option<Receiver<String>>,
     test_fire_raw: Option<String>,
     test_fire_steps: Vec<TestFireStep>,
@@ -53,11 +54,15 @@ pub struct SettingsTab {
 
 impl SettingsTab {
     pub fn new() -> Self {
+        let daemon_exe_path = detect_daemon_exe_path()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let cached_check = fypos_core::validate_elevated_install_path(Path::new(&daemon_exe_path))
+            .map_err(|e| format!("{e:#}"));
         Self {
             install_state: detect_install_state(),
-            daemon_exe_path: detect_daemon_exe_path()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default(),
+            cached_install_path_check: (daemon_exe_path.clone(), cached_check),
+            daemon_exe_path,
             test_fire_rx: None,
             test_fire_raw: None,
             test_fire_steps: Vec::new(),
@@ -72,6 +77,19 @@ impl SettingsTab {
 
     pub fn refresh_install_state(&mut self) {
         self.install_state = detect_install_state();
+        let check = fypos_core::validate_elevated_install_path(Path::new(&self.daemon_exe_path))
+            .map_err(|e| format!("{e:#}"));
+        self.cached_install_path_check = (self.daemon_exe_path.clone(), check);
+    }
+
+    fn install_path_error(&mut self) -> Option<String> {
+        if self.cached_install_path_check.0 != self.daemon_exe_path {
+            let check =
+                fypos_core::validate_elevated_install_path(Path::new(&self.daemon_exe_path))
+                    .map_err(|e| format!("{e:#}"));
+            self.cached_install_path_check = (self.daemon_exe_path.clone(), check);
+        }
+        self.cached_install_path_check.1.as_ref().err().cloned()
     }
 
     #[cfg(debug_assertions)]
@@ -707,6 +725,14 @@ impl SettingsTab {
                                     }
                                 }
                             });
+                            let install_path_err = self.install_path_error();
+                            if let Some(ref reason) = install_path_err {
+                                ui.add_space(4.0_f32);
+                                ui.label(
+                                    RichText::new(format!("Can't install startup task: {reason}"))
+                                        .color(WARN_FG),
+                                );
+                            }
                             ui.add_space(8.0_f32);
                             crate::theme::row_centered_wrapped(ui, |ui| {
                                 ui.label(RichText::new("Startup task:").color(TEXT_MUTED));
@@ -724,14 +750,21 @@ impl SettingsTab {
                             });
                             ui.add_space(6.0_f32);
                             ui.horizontal_wrapped(|ui| {
-                                let can_install = !self.install_state.task_installed;
+                                let can_install = !self.install_state.task_installed
+                                    && install_path_err.is_none();
                                 let install_resp = ui.add_enabled(
                                     can_install,
                                     egui::Button::new("Install startup task (at logon)"),
                                 );
                                 if !can_install {
-                                    install_resp
-                                        .on_disabled_hover_text("The startup task is already installed.");
+                                    let tip = if self.install_state.task_installed {
+                                        "The startup task is already installed."
+                                    } else {
+                                        install_path_err.as_deref().unwrap_or(
+                                            "fypos-daemon.exe is not in an admin-only folder.",
+                                        )
+                                    };
+                                    install_resp.on_disabled_hover_text(tip);
                                 } else if install_resp.clicked() {
                                     match install_task_elevated(&self.daemon_exe_path) {
                                         Ok(()) => {

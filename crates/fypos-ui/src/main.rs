@@ -253,6 +253,7 @@ impl FyposApp {
                             "lacks a valid Authenticode signature".to_string(),
                         ],
                     }],
+                    unreadable_tasks_count: 0,
                 };
                 startup_tab.set_preview_data(base, diff, "LM Studio");
             }

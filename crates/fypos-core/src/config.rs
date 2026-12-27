@@ -753,6 +753,187 @@ pub fn resolve_toast_icon_png() -> Option<PathBuf> {
     })
 }
 
+/// Validate that an `--error-file` path is strictly a brand-new `fypos-err-*.txt` file
+/// directly inside `allowed_temp_dir` (never overwrites, never writes elsewhere).
+pub fn validate_error_file_path(path: &Path, allowed_temp_dir: &Path) -> Result<()> {
+    if is_symlink_or_reparse(path) {
+        anyhow::bail!(
+            "refusing to use symlink/reparse error file {}",
+            path.display()
+        );
+    }
+    if path.exists() {
+        anyhow::bail!(
+            "refusing to overwrite existing error file {}",
+            path.display()
+        );
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("error file path missing valid filename")?;
+    if !name.starts_with("fypos-err-") || !name.ends_with(".txt") || name.contains(['\\', '/']) {
+        anyhow::bail!("invalid error file name '{name}'");
+    }
+    let parent = path
+        .parent()
+        .context("error file path missing parent directory")?;
+    if is_symlink_or_reparse(parent) {
+        anyhow::bail!(
+            "refusing to write error file inside symlink/reparse directory {}",
+            parent.display()
+        );
+    }
+    let canon_parent = fs::canonicalize(parent)
+        .with_context(|| format!("error file parent directory invalid: {}", parent.display()))?;
+    let canon_temp = fs::canonicalize(allowed_temp_dir)
+        .with_context(|| format!("temp directory invalid: {}", allowed_temp_dir.display()))?;
+    if !canon_parent
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&canon_temp.to_string_lossy())
+    {
+        anyhow::bail!(
+            "error file must be directly inside temp directory {} (got {})",
+            canon_temp.display(),
+            canon_parent.display()
+        );
+    }
+    Ok(())
+}
+
+/// Check `icacls` output text to determine whether a standard user/group has write, modify,
+/// or full control rights on a directory or file.
+pub fn icacls_grants_standard_user_write(icacls_stdout: &str) -> bool {
+    const STANDARD_PRINCIPALS: &[&str] = &[
+        "builtin\\users",
+        "\\users:",
+        "everyone:",
+        "nt authority\\authenticated users:",
+        "authenticated users:",
+        "*s-1-5-32-545:",
+        "*s-1-5-11:",
+        "*s-1-1-0:",
+    ];
+    for line in icacls_stdout.lines() {
+        let lower = line.trim().to_ascii_lowercase();
+        let matches_principal =
+            STANDARD_PRINCIPALS.iter().any(|p| lower.contains(p)) || lower.starts_with("users:");
+        if !matches_principal {
+            continue;
+        }
+        // Ignore pure read-only grants; flag any write/modify/full/delete/take-ownership rights.
+        if lower.contains("(f)")
+            || lower.contains("(m)")
+            || lower.contains("(w)")
+            || lower.contains("(wd)")
+            || lower.contains("(ad)")
+            || lower.contains("(wo)")
+            || lower.contains("(dc)")
+            || lower.contains("(d)")
+            || lower.contains("(wea)")
+            || lower.contains("(wa)")
+            || lower.contains("full")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Check whether `exe_path` resides in an admin-only directory safe for installing an elevated
+/// scheduled task (`Err(plain_reason)` if standard users can write to it or it is unverified).
+pub fn validate_elevated_install_path(exe_path: &Path) -> Result<(), String> {
+    let raw = exe_path.to_string_lossy();
+    if raw.trim().is_empty() {
+        return Err("fypos-daemon.exe path is empty.".to_string());
+    }
+    if !exe_path.exists() || !exe_path.is_file() {
+        return Err(format!("fypos-daemon.exe was not found at '{raw}'."));
+    }
+    if is_symlink_or_reparse(exe_path) {
+        return Err(
+            "fypos-daemon.exe is a symlink or reparse point, which is unsafe for an elevated task."
+                .to_string(),
+        );
+    }
+    let Some(parent) = exe_path.parent() else {
+        return Err("Could not determine the folder containing fypos-daemon.exe.".to_string());
+    };
+    if is_symlink_or_reparse(parent) {
+        return Err(
+            "The folder containing fypos-daemon.exe is a symlink or reparse point.".to_string(),
+        );
+    }
+
+    let lower_parent = parent
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    for unsafe_marker in [
+        "\\users\\",
+        "\\temp\\",
+        "\\downloads\\",
+        "\\desktop\\",
+        "\\target\\debug",
+        "\\target\\release",
+        "\\programdata\\",
+    ] {
+        if lower_parent.contains(unsafe_marker)
+            || lower_parent.ends_with(unsafe_marker.trim_end_matches('\\'))
+        {
+            return Err(
+                "Standard users can write to this folder, so another program could replace fypos-daemon.exe and run as administrator. Move FYPOS to C:\\Program Files\\FYPOS (or use the installer)."
+                    .to_string(),
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("icacls")
+            .arg(parent)
+            .output()
+            .map_err(|e| format!("Could not verify folder permissions with icacls: {e}"))?;
+        if !out.status.success() {
+            return Err(
+                "Could not verify permissions on the folder containing fypos-daemon.exe."
+                    .to_string(),
+            );
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if icacls_grants_standard_user_write(&stdout) {
+            return Err(
+                "Standard users can write to this folder, so another program could replace fypos-daemon.exe and run as administrator. Move FYPOS to C:\\Program Files\\FYPOS (or use the installer)."
+                    .to_string(),
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// Check whether `exe_path` is an installed `fypos-daemon.exe` inside a standard admin-only
+/// Program Files location (used to validate FYPOS's own scheduled task).
+pub fn is_installed_fypos_daemon_path(exe_path: &Path) -> bool {
+    let file_ok = exe_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("fypos-daemon.exe"));
+    if !file_ok {
+        return false;
+    }
+    let lower = exe_path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    let in_program_files = lower.contains(r"\program files\fypos\fypos-daemon.exe")
+        || lower.contains(r"\program files (x86)\fypos\fypos-daemon.exe");
+    if !in_program_files {
+        return false;
+    }
+    validate_elevated_install_path(exe_path).is_ok()
+}
+
 /// Register the `AppUserModelId` under `HKCU\Software\Classes\AppUserModelId\<app_id>`
 /// so Windows Toast notifications display cleanly during both installed and dev runs
 /// (requires no administrator rights).

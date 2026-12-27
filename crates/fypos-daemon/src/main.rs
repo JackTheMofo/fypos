@@ -718,11 +718,13 @@ fn extract_error_file_arg(raw_args: &[String]) -> (Option<PathBuf>, Vec<String>)
 }
 
 fn write_error_file(path: &Path, err_msg: &str) {
-    if is_symlink_or_reparse(path) {
+    if fypos_core::validate_error_file_path(path, &std::env::temp_dir()).is_err() {
         return;
     }
     let capped: String = err_msg.chars().take(4096).collect();
-    let _ = fs::write(path, capped);
+    if let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(path) {
+        let _ = file.write_all(capped.as_bytes());
+    }
 }
 
 fn main() -> Result<()> {

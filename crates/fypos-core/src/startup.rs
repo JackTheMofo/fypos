@@ -304,6 +304,9 @@ pub struct StartupDiff {
     pub removed: Vec<StartupEntry>,
     pub modified: Vec<(StartupEntry, StartupEntry)>,
     pub suspicious: Vec<SuspiciousEntry>,
+    /// Number of scheduled task files/folders that could not be read (e.g. access denied).
+    #[serde(default)]
+    pub unreadable_tasks_count: usize,
 }
 
 impl StartupDiff {
@@ -475,12 +478,47 @@ pub fn diff_baselines(
         removed,
         modified,
         suspicious,
+        unreadable_tasks_count: 0,
     }
+}
+
+/// Return `true` if `entry` is FYPOS's own scheduled task pointing strictly to the installed,
+/// admin-only `fypos-daemon.exe --daemon`.
+pub fn is_trusted_fypos_task(entry: &StartupEntry) -> bool {
+    if entry.source != StartupSource::ScheduledTask {
+        return false;
+    }
+    let clean_name = entry.name.trim().trim_start_matches(['\\', '/']);
+    if !clean_name.eq_ignore_ascii_case("fypos") {
+        return false;
+    }
+    let exe = entry
+        .target_path
+        .as_deref()
+        .or(entry.executable_path.as_deref());
+    let Some(exe_str) = exe else {
+        return false;
+    };
+    let has_daemon_flag = entry.command.to_ascii_lowercase().contains("--daemon")
+        || entry
+            .arguments
+            .as_deref()
+            .is_some_and(|a| a.to_ascii_lowercase().contains("--daemon"));
+    has_daemon_flag && crate::config::is_installed_fypos_daemon_path(Path::new(exe_str))
 }
 
 /// Evaluate heuristics on a startup entry and return all matching suspicion reasons.
 pub fn assess_suspicious_entry(entry: &StartupEntry, ctx: &PathContext) -> Vec<String> {
+    if is_trusted_fypos_task(entry) {
+        return Vec::new();
+    }
     let mut reasons = Vec::new();
+    let clean_name = entry.name.trim().trim_start_matches(['\\', '/']);
+    if entry.source == StartupSource::ScheduledTask && clean_name.eq_ignore_ascii_case("fypos") {
+        reasons.push(
+            "FYPOS task does not point to an installed, admin-only fypos-daemon.exe".to_string(),
+        );
+    }
     let expanded_cmd = ctx.expand_env(&entry.command);
     let expanded_args = entry
         .arguments
@@ -636,7 +674,14 @@ pub fn extract_executable_path(command: &str) -> Option<String> {
 
 /// Scan Registry Run/RunOnce, Startup folders, and Scheduled Tasks into a `StartupBaseline`.
 pub fn scan_system_startup(ctx: &PathContext) -> StartupBaseline {
+    scan_system_startup_with_stats(ctx).0
+}
+
+/// Like [`scan_system_startup`], also returning how many scheduled task files/folders could not
+/// be read (e.g. because administrator permission is required).
+pub fn scan_system_startup_with_stats(ctx: &PathContext) -> (StartupBaseline, usize) {
     let mut entries = Vec::new();
+    let mut unreadable_tasks = 0usize;
 
     #[cfg(windows)]
     scan_registry_run_keys(ctx, &mut entries);
@@ -666,12 +711,21 @@ pub fn scan_system_startup(ctx: &PathContext) -> StartupBaseline {
     // Scheduled Tasks XML definitions under C:\Windows\System32\Tasks.
     let sysroot = ctx.get_var("SystemRoot").unwrap_or(r"C:\Windows");
     let tasks_dir = PathBuf::from(sysroot).join(r"System32\Tasks");
-    scan_scheduled_tasks_dir(&tasks_dir, &tasks_dir, ctx, &mut entries);
+    scan_scheduled_tasks_dir(
+        &tasks_dir,
+        &tasks_dir,
+        ctx,
+        &mut entries,
+        &mut unreadable_tasks,
+    );
 
-    StartupBaseline {
-        captured_at: now_utc_iso8601(),
-        entries,
-    }
+    (
+        StartupBaseline {
+            captured_at: now_utc_iso8601(),
+            entries,
+        },
+        unreadable_tasks,
+    )
 }
 
 /// Parsed target information from a Windows `.lnk` (MS-SHLLINK) shortcut file.
@@ -942,27 +996,112 @@ fn scan_startup_folder(
     }
 }
 
+/// Decode Windows Task Scheduler XML bytes (handles UTF-16LE/BE with BOM, BOM-less UTF-16LE,
+/// UTF-8 BOM, and plain UTF-8).
+pub fn decode_task_xml_bytes(bytes: &[u8]) -> Option<String> {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let u16s: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        return String::from_utf16(&u16s).ok();
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let u16s: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
+            .collect();
+        return String::from_utf16(&u16s).ok();
+    }
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8(bytes[3..].to_vec()).ok();
+    }
+    if bytes.len() >= 4 && bytes.len().is_multiple_of(2) {
+        let sample = bytes.len().min(64);
+        let odd_zeros = bytes[..sample]
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .filter(|&&b| b == 0)
+            .count();
+        if odd_zeros * 4 >= sample {
+            let u16s: Vec<u16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            if let Ok(s) = String::from_utf16(&u16s) {
+                return Some(s);
+            }
+        }
+    }
+    String::from_utf8(bytes.to_vec()).ok()
+}
+
+/// Filter out built-in Windows OS task folders so the Startup list stays focused on user/app tasks.
+pub fn is_builtin_windows_task(rel_name: &str) -> bool {
+    let lower = rel_name
+        .trim()
+        .replace('/', "\\")
+        .trim_start_matches('\\')
+        .to_ascii_lowercase();
+    lower.starts_with(r"microsoft\windows\")
+        || lower.starts_with(r"microsoft\windows defender\")
+        || lower.starts_with(r"microsoft\xblgamesave\")
+}
+
 fn scan_scheduled_tasks_dir(
     root: &Path,
     dir: &Path,
     ctx: &PathContext,
     out: &mut Vec<StartupEntry>,
+    unreadable_tasks: &mut usize,
 ) {
-    let Ok(read_dir) = fs::read_dir(dir) else {
-        return;
+    let read_dir = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(_) => {
+            *unreadable_tasks += 1;
+            return;
+        }
     };
     for entry in read_dir.flatten() {
         let path = entry.path();
+        let rel_name = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .to_string();
         if path.is_dir() {
-            scan_scheduled_tasks_dir(root, &path, ctx, out);
+            if is_builtin_windows_task(&format!("{rel_name}\\")) {
+                continue;
+            }
+            scan_scheduled_tasks_dir(root, &path, ctx, out, unreadable_tasks);
             continue;
         }
-        if !path.is_file() {
+        if !path.is_file() || is_builtin_windows_task(&rel_name) {
             continue;
         }
-        let Ok(xml) = fs::read_to_string(&path) else {
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(_) => {
+                *unreadable_tasks += 1;
+                continue;
+            }
+        };
+        let Some(xml) = decode_task_xml_bytes(&bytes) else {
+            *unreadable_tasks += 1;
             continue;
         };
+        if let Some(enabled) = extract_xml_tag(&xml, "Enabled") {
+            if enabled.eq_ignore_ascii_case("false") {
+                continue;
+            }
+        }
         let Some(cmd) = extract_xml_tag(&xml, "Command") else {
             continue;
         };
@@ -972,11 +1111,6 @@ fn scan_scheduled_tasks_dir(
         } else {
             format!("{cmd} {args}")
         };
-        let rel_name = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .to_string();
         out.push(build_entry(
             StartupSource::ScheduledTask,
             rel_name,
