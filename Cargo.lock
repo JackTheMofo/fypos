@@ -1247,6 +1247,8 @@ dependencies = [
  "fypos-core",
  "image",
  "rfd",
+ "serde",
+ "serde_json",
  "tiny-skia",
  "tracing",
 ]

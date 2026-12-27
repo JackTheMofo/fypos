@@ -28,6 +28,7 @@ pub struct HomeStats {
     pub held_processes: usize,
     pub startup_scanned: bool,
     pub startup_entry_count: usize,
+    pub suspicious_startup_count: usize,
     pub self_check_passed: bool,
 }
 
@@ -36,6 +37,7 @@ pub fn render_home(
     protection_state: &ProtectionState,
     stats: &HomeStats,
     wolf_tex: Option<&TextureHandle>,
+    wolf_mask_tex: Option<&TextureHandle>,
 ) -> HomeAction {
     let mut action = HomeAction::None;
 
@@ -43,15 +45,24 @@ pub fn render_home(
         .id_salt("home_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            let (eyebrow, title, subtitle, border_col, accent_col) =
-                status_copy(protection_state, stats.armed_decoys, stats.held_processes);
+            let (eyebrow, title, subtitle, border_col, accent_col, wolf_tint) = status_copy(
+                protection_state,
+                stats.armed_decoys,
+                stats.held_processes,
+                stats.suspicious_startup_count,
+            );
+            let active_wolf_tex = if wolf_tint == egui::Color32::WHITE {
+                wolf_tex
+            } else {
+                wolf_mask_tex.or(wolf_tex)
+            };
 
             // Hero status card with geometric hexagon + wolf mark.
             card_frame_bordered(border_col).show(ui, |ui| {
                 let compact = ui.available_width() < 640.0_f32;
                 if compact {
                     ui.vertical(|ui| {
-                        render_wolf_hex(ui, wolf_tex, border_col, 96.0_f32);
+                        render_wolf_hex(ui, active_wolf_tex, border_col, wolf_tint, 96.0_f32);
                         ui.add_space(10.0_f32);
                         ui.label(section_eyebrow(eyebrow, accent_col));
                         ui.add_space(4.0_f32);
@@ -59,13 +70,18 @@ pub fn render_home(
                         ui.add_space(4.0_f32);
                         ui.label(RichText::new(subtitle).color(TEXT_SECONDARY));
                         ui.add_space(12.0_f32);
-                        if let Some(act) = render_hero_button(ui, protection_state) {
+                        if let Some(act) = render_hero_button(
+                            ui,
+                            protection_state,
+                            stats.held_processes,
+                            stats.suspicious_startup_count,
+                        ) {
                             action = act;
                         }
                     });
                 } else {
                     ui.horizontal(|ui| {
-                        render_wolf_hex(ui, wolf_tex, border_col, 140.0_f32);
+                        render_wolf_hex(ui, active_wolf_tex, border_col, wolf_tint, 140.0_f32);
                         ui.add_space(20.0_f32);
                         ui.vertical(|ui| {
                             ui.add_space(16.0_f32);
@@ -76,7 +92,12 @@ pub fn render_home(
                             ui.label(RichText::new(subtitle).color(TEXT_SECONDARY));
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if let Some(act) = render_hero_button(ui, protection_state) {
+                            if let Some(act) = render_hero_button(
+                                ui,
+                                protection_state,
+                                stats.held_processes,
+                                stats.suspicious_startup_count,
+                            ) {
                                 action = act;
                             }
                         });
@@ -244,28 +265,37 @@ pub fn render_home(
                             ui.painter().rect_filled(rect, 0.0_f32, BORDER);
                             ui.add_space(2.0_f32);
                         }
-                        ui.horizontal(|ui| {
-                            let text_col = if done { TEAL_BRIGHT } else { TEXT_PRIMARY };
-                            ui.label(RichText::new(label).color(text_col));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if done {
-                                        ui.label(RichText::new("Done").color(TEAL_BRIGHT));
-                                    } else if ui
-                                        .add(
-                                            egui::Label::new(
-                                                RichText::new(link).color(TEAL_BRIGHT),
-                                            )
-                                            .sense(egui::Sense::click()),
-                                        )
-                                        .clicked()
-                                    {
-                                        action = step_action;
-                                    }
-                                },
-                            );
-                        });
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 28.0_f32),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                let text_col = if done { TEXT_SECONDARY } else { TEXT_PRIMARY };
+                                if done {
+                                    crate::theme::draw_check_icon(ui, 16.0_f32, TEAL_BRIGHT);
+                                    ui.add_space(2.0_f32);
+                                }
+                                ui.label(RichText::new(label).color(text_col));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if done {
+                                            // Completed step: clearly done and NOT clickable.
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new("Done").color(TEAL_BRIGHT),
+                                                )
+                                                .selectable(false),
+                                            );
+                                        } else {
+                                            let resp = crate::theme::text_link(ui, link);
+                                            if resp.clicked() || resp.changed() {
+                                                action = step_action;
+                                            }
+                                        }
+                                    },
+                                );
+                            },
+                        );
                         ui.add_space(6.0_f32);
                     }
                 });
@@ -279,6 +309,7 @@ fn render_wolf_hex(
     ui: &mut egui::Ui,
     wolf_tex: Option<&TextureHandle>,
     stroke_color: egui::Color32,
+    wolf_tint: egui::Color32,
     size: f32,
 ) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
@@ -297,13 +328,32 @@ fn render_wolf_hex(
             tex.id(),
             icon_rect,
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            egui::Color32::WHITE,
+            wolf_tint,
         );
     }
 }
 
-fn render_hero_button(ui: &mut egui::Ui, state: &ProtectionState) -> Option<HomeAction> {
+fn render_hero_button(
+    ui: &mut egui::Ui,
+    state: &ProtectionState,
+    held_processes: usize,
+    suspicious_startup_count: usize,
+) -> Option<HomeAction> {
+    if held_processes > 0 {
+        return if primary_teal_button(ui, "Review held process").clicked() {
+            Some(HomeAction::OpenActivity)
+        } else {
+            None
+        };
+    }
     match state {
+        ProtectionState::Protected if suspicious_startup_count > 0 => {
+            if crate::theme::outline_teal_button(ui, "Review startup").clicked() {
+                Some(HomeAction::OpenStartupScan)
+            } else {
+                None
+            }
+        }
         ProtectionState::Protected => {
             if crate::theme::outline_teal_button(ui, "Pause protection").clicked() {
                 Some(HomeAction::PauseProtection)
@@ -342,13 +392,8 @@ fn render_count_card(
         ui.add_space(6.0_f32);
         ui.label(heading_text(value, 28.0_f32).color(value_color));
         ui.add_space(6.0_f32);
-        if ui
-            .add(
-                egui::Label::new(RichText::new(link_label).color(TEAL_BRIGHT))
-                    .sense(egui::Sense::click()),
-            )
-            .clicked()
-        {
+        let resp = crate::theme::text_link(ui, link_label);
+        if resp.clicked() || resp.changed() {
             clicked = true;
         }
     });
@@ -359,29 +404,42 @@ fn status_copy(
     state: &ProtectionState,
     armed_decoys: usize,
     held_processes: usize,
+    suspicious_startup_count: usize,
 ) -> (
     &'static str,
     &'static str,
     &'static str,
     egui::Color32,
     egui::Color32,
+    egui::Color32,
 ) {
+    // Frozen processes stay red and always take highest priority.
     if held_processes > 0 {
         return (
             "ACTION NEEDED",
             "A frozen process is waiting for you",
-            "Open Activity to quarantine, resume, or trust it.",
+            "Open Activity to quarantine, allow once, or always allow it.",
+            RED,
             RED,
             RED,
         );
     }
     match state {
+        ProtectionState::Protected if suspicious_startup_count > 0 => (
+            "CHECK STARTUP",
+            "Protected, check your startup entries",
+            "Your decoys are watched, and flagged startup entries need your review.",
+            AMBER,
+            AMBER,
+            AMBER,
+        ),
         ProtectionState::Protected => (
             "PROTECTED",
             "Your decoys are being watched",
             "Suspicious programs that touch a decoy will be frozen immediately.",
             TEAL_LINE,
             TEAL_BRIGHT,
+            egui::Color32::WHITE,
         ),
         ProtectionState::NoDecoysArmed => (
             "NOT PROTECTED",
@@ -389,11 +447,13 @@ fn status_copy(
             "The daemon is running, but nothing is planted to watch.",
             AMBER,
             AMBER,
+            AMBER,
         ),
         ProtectionState::Error(_) => (
             "ACTION NEEDED",
             "Protection hit an error",
             "Check the daemon status banner or Settings for details.",
+            RED,
             RED,
             RED,
         ),
@@ -409,7 +469,30 @@ fn status_copy(
                 sub,
                 AMBER,
                 AMBER,
+                egui::Color32::WHITE,
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_status_prioritizes_frozen_red_over_startup_amber() {
+        let (eyebrow, title, _, border, _, wolf) =
+            status_copy(&ProtectionState::Protected, 10, 0, 2);
+        assert_eq!(eyebrow, "CHECK STARTUP");
+        assert_eq!(title, "Protected, check your startup entries");
+        assert_eq!(border, AMBER);
+        assert_eq!(wolf, AMBER);
+
+        // Frozen processes stay red and take priority even when suspicious startup entries exist.
+        let (eyebrow_f, _, _, border_f, _, wolf_f) =
+            status_copy(&ProtectionState::Protected, 10, 1, 2);
+        assert_eq!(eyebrow_f, "ACTION NEEDED");
+        assert_eq!(border_f, RED);
+        assert_eq!(wolf_f, RED);
     }
 }

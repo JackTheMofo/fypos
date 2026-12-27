@@ -28,8 +28,9 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target\release\fypos-daemon.exe dist\fypos-daemon.exe
           Copy-Item target\release\fypos-ui.exe dist\fypos-ui.exe
+          Copy-Item crates\fypos-ui\assets\icon-small-bold-256.png dist\fypos-toast.png
 
-          $lines = foreach ($name in @("fypos-daemon.exe", "fypos-ui.exe")) {
+          $lines = foreach ($name in @("fypos-daemon.exe", "fypos-ui.exe", "fypos-toast.png")) {
             $hash = (Get-FileHash -Algorithm SHA256 "dist\$name").Hash.ToLowerInvariant()
             "$hash  $name"
           }
@@ -43,5 +44,6 @@ jobs:
           files: |
             dist/fypos-daemon.exe
             dist/fypos-ui.exe
+            dist/fypos-toast.png
             dist/SHA256SUMS.txt
           generate_release_notes: true

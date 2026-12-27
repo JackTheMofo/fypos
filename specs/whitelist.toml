@@ -13,7 +13,8 @@ names = [
 ]
 
 [protected_processes]
-# Windows processes that must never be suspended or killed when located in their expected system directory.
+# Tier A: Windows processes that must NEVER be suspended or firewall-blocked when located in
+# their expected protected directory AND validly signed by Microsoft.
 system32 = [
     "csrss.exe",
     "lsass.exe",
@@ -28,6 +29,8 @@ system32 = [
     "sihost.exe",
     "ctfmon.exe",
     "audiodg.exe",
+    "conhost.exe",
+    "openconsole.exe",
 ]
 windows_dir = [
     "explorer.exe",
@@ -38,19 +41,42 @@ defender_dirs = [
 defender_roots = [
     "%ProgramData%\\Microsoft\\Windows Defender",
     "%ProgramFiles%\\Windows Defender",
+    "%ProgramFiles%\\Windows Defender Advanced Threat Protection",
 ]
 
 [builtin_ignore]
-# Built-in full-path ignore patterns (admin-only paths; matched with Microsoft signature when known).
+# Tier B: Built-in trusted scanners, security, servicing, backup, and WindowsTerminal OpenConsole.
+# ALWAYS requires a valid signature matching `signer_substring` ("Microsoft").
 signer_substring = "Microsoft"
 paths = [
+    # Tier A Microsoft-signed packaged OpenConsole.exe
+    "%ProgramFiles%\\WindowsApps\\Microsoft.WindowsTerminal_*\\OpenConsole.exe",
+    # Defender
     "%ProgramData%\\Microsoft\\Windows Defender\\Platform\\*\\MsMpEng.exe",
     "%ProgramData%\\Microsoft\\Windows Defender\\Platform\\*\\MpDefenderCoreService.exe",
     "%ProgramData%\\Microsoft\\Windows Defender\\Platform\\*\\NisSrv.exe",
+    "%ProgramData%\\Microsoft\\Windows Defender\\Platform\\*\\MpCmdRun.exe",
     "%ProgramFiles%\\Windows Defender\\MsMpEng.exe",
+    "%ProgramFiles%\\Windows Defender\\MpDefenderCoreService.exe",
+    "%ProgramFiles%\\Windows Defender\\NisSrv.exe",
+    "%ProgramFiles%\\Windows Defender\\MpCmdRun.exe",
+    "%ProgramFiles%\\Windows Defender Advanced Threat Protection\\MsSense.exe",
+    # Search
     "%SystemRoot%\\System32\\SearchProtocolHost.exe",
     "%SystemRoot%\\System32\\SearchIndexer.exe",
     "%SystemRoot%\\System32\\SearchFilterHost.exe",
+    # Security
+    "%SystemRoot%\\System32\\SecurityHealthService.exe",
+    "%SystemRoot%\\System32\\smartscreen.exe",
+    # Servicing
+    "%SystemRoot%\\WinSxS\\*\\TiWorker.exe",
+    "%SystemRoot%\\servicing\\TrustedInstaller.exe",
+    "%SystemRoot%\\System32\\CompatTelRunner.exe",
+    # Backup
+    "%SystemRoot%\\System32\\VSSVC.exe",
+    "%SystemRoot%\\System32\\wbengine.exe",
+    "%SystemRoot%\\System32\\fhmanagew.exe",
+    "%SystemRoot%\\System32\\sdclt.exe",
 ]
 
 [system_roles]
@@ -278,20 +304,29 @@ kind = "sync"
 name = "OneDrive"
 exes = ["onedrive.exe"]
 signer = "Microsoft"
-user_dirs = ["\\appdata\\local\\microsoft\\onedrive"]
+user_dirs = [
+    "\\appdata\\local\\microsoft\\onedrive",
+    "\\microsoft onedrive\\",
+]
 
 [[known_readers]]
 kind = "sync"
 name = "Dropbox"
 exes = ["dropbox.exe"]
 signer = "Dropbox"
-user_dirs = ["\\appdata\\roaming\\dropbox\\bin"]
+user_dirs = [
+    "\\appdata\\roaming\\dropbox\\bin",
+    "\\dropbox\\client\\",
+]
 
 [[known_readers]]
 kind = "sync"
 name = "Google Drive"
 exes = ["googledrivefs.exe"]
 signer = "Google"
+user_dirs = [
+    "\\google\\drive file stream\\",
+]
 
 # ---- Exact publisher signer names for backup and security vendors ----
 
@@ -358,4 +393,3 @@ signer = "Google"
 "beijing huorong network technology co., ltd." = "Huorong"
 "beijing qihu technology co., ltd." = "360"
 "heimdal security a/s" = "Heimdal"
-"acronis international gmbh" = "Acronis"

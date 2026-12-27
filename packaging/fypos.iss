@@ -28,19 +28,25 @@ Source: "..\target\release\{#UiExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\specs\decoys.toml"; DestDir: "{app}\specs"; Flags: ignoreversion
 Source: "..\specs\whitelist.toml"; DestDir: "{app}\specs"; Flags: ignoreversion
 Source: "..\crates\fypos-ui\assets\fypos.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\crates\fypos-ui\assets\icon-small-bold-256.png"; DestDir: "{app}"; DestName: "fypos-toast.png"; Flags: ignoreversion
 
 [Dirs]
 Name: "{commonappdata}\FYPOS"
 Name: "{commonappdata}\FYPOS\quarantine"
 
+[Registry]
+Root: HKLM; Subkey: "SOFTWARE\Classes\AppUserModelId\FYPOS"; ValueType: string; ValueName: "DisplayName"; ValueData: "FYPOS"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "SOFTWARE\Classes\AppUserModelId\FYPOS"; ValueType: string; ValueName: "IconUri"; ValueData: "{app}\fypos-toast.png"
+
 [Icons]
-Name: "{group}\{#AppName}"; Filename: "{app}\{#UiExe}"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#UiExe}"; Tasks: desktopicon
+Name: "{group}\{#AppName}"; Filename: "{app}\{#UiExe}"; AppUserModelID: "FYPOS"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#UiExe}"; AppUserModelID: "FYPOS"; Tasks: desktopicon
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
 
 [Run]
+Filename: "{app}\{#DaemonExe}"; Parameters: "--lock-data-dir"; Flags: runhidden waituntilterminated; StatusMsg: "Securing FYPOS data directory permissions..."
 Filename: "schtasks.exe"; Parameters: "/Create /TN ""FYPOS"" /SC ONLOGON /RL HIGHEST /TR ""\""{app}\{#DaemonExe}\"" --daemon"" /F"; Flags: runhidden waituntilterminated; StatusMsg: "Registering FYPOS elevated startup task..."
 Filename: "{app}\{#UiExe}"; Description: "Launch FYPOS"; Flags: nowait postinstall skipifsilent
 

@@ -7,6 +7,8 @@
 
 /// Application User Model ID used when dispatching Windows Toast notifications.
 const TOAST_APP_ID: &str = "FYPOS";
+const DECOY_RESTORED_TOAST_BODY: &str =
+    "Restored a decoy you or a program deleted. To remove it for good, disarm it in FYPOS.";
 
 #[derive(Debug, Clone)]
 pub struct Notifier {
@@ -49,6 +51,21 @@ impl Notifier {
         );
     }
 
+    /// Notify that a missing armed decoy was automatically restored by the daemon.
+    pub fn notify_decoy_restored(&self) {
+        self.send_toast("FYPOS: Decoy Restored", DECOY_RESTORED_TOAST_BODY);
+    }
+
+    /// Notify that auto-restore paused for a decoy deleted 3 times today.
+    pub fn notify_decoy_restore_paused(&self, decoy_name: &str) {
+        self.send_toast(
+            "FYPOS: Action Needed",
+            &format!(
+                "'{decoy_name}' was deleted 3 times today. Auto-restore paused — open FYPOS to keep it armed or disarm it."
+            ),
+        );
+    }
+
     /// Notify that a newer FYPOS release is available on GitHub Releases.
     #[allow(dead_code)]
     pub fn notify_update_available(&self, current_version: &str, latest_tag: &str) {
@@ -63,8 +80,8 @@ impl Notifier {
             return;
         }
         if let Err(err) = show_windows_toast(title, body) {
-            // Notifications are best-effort (e.g. Session 0 services cannot show interactive UI).
-            tracing::debug!(%err, title, "failed to display Windows toast notification");
+            tracing::warn!(%err, title, "failed to display Windows toast notification");
+            eprintln!("[FYPOS WARN] Failed to display Windows toast notification ({title}): {err}");
         }
     }
 }
@@ -93,11 +110,28 @@ fn escape_xml(input: &str) -> String {
     out
 }
 
+/// Ensure `HKCU\Software\Classes\AppUserModelId\FYPOS` is registered with a PNG `IconUri`
+/// (works for both installed builds and dev runs).
+pub fn ensure_toast_app_id_registered() {
+    static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| {
+        let icon = fypos_core::resolve_toast_icon_png();
+        if let Err(err) =
+            fypos_core::register_app_user_model_id(TOAST_APP_ID, "FYPOS", icon.as_deref())
+        {
+            tracing::warn!(%err, app_id = TOAST_APP_ID, "could not register AppUserModelId for toast notifications");
+            eprintln!("[FYPOS WARN] Could not register AppUserModelId '{TOAST_APP_ID}': {err}");
+        }
+    });
+}
+
 #[cfg(windows)]
 fn show_windows_toast(title: &str, body: &str) -> windows::core::Result<()> {
     use windows::core::HSTRING;
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+
+    ensure_toast_app_id_registered();
 
     let xml = XmlDocument::new()?;
     xml.LoadXml(&HSTRING::from(build_toast_xml(title, body)))?;
@@ -127,5 +161,13 @@ mod tests {
         assert!(
             xml.contains("evil&amp;co.exe touched &apos;passwords&apos; &amp; &quot;seed&quot;")
         );
+    }
+
+    #[test]
+    fn decoy_restored_toast_matches_exact_copy() {
+        let xml = build_toast_xml("FYPOS: Decoy Restored", DECOY_RESTORED_TOAST_BODY);
+        assert!(xml.contains(
+            "Restored a decoy you or a program deleted. To remove it for good, disarm it in FYPOS."
+        ));
     }
 }
