@@ -654,18 +654,22 @@ impl AppNotice {
 /// Convert a technical elevation/command error into a plain-English [`AppNotice`] with the
 /// raw exit code / error preserved under `Details`.
 pub fn classify_admin_error(action_verb: &str, err: &str) -> AppNotice {
-    let lower = err.to_ascii_lowercase();
+    let trimmed = err.trim();
+    let lower = trimmed.to_ascii_lowercase();
     let message = if lower.contains("uac prompt was cancelled")
         || lower.contains("error_cancelled")
         || lower.contains("administrator permission is required")
     {
         format!("Couldn't {action_verb}: administrator permission was not given.")
     } else if lower.contains("could not locate fypos-daemon.exe") || lower.contains("not found") {
-        format!("Couldn't {action_verb}: fypos-daemon.exe was not found.")
+        format!("Couldn't {action_verb}: {trimmed}")
+    } else if !trimmed.is_empty() && !lower.starts_with("elevated helper exited with code") {
+        let single_line = trimmed.lines().next().unwrap_or(trimmed).trim();
+        format!("Couldn't {action_verb}: {single_line}")
     } else {
         format!("Couldn't {action_verb}.")
     };
-    AppNotice::error(message, Some(err.trim().to_string()))
+    AppNotice::error(message, Some(trimmed.to_string()))
 }
 
 /// Render the shared top notification banner.

@@ -3,14 +3,15 @@ use fypos_core::{
     build_takeown_args, can_always_allow_event, check_windows_cmdline_len,
     classify_protection_state, collapse_duplicate_events, diff_baselines,
     event_display_program_label, extract_executable_path, format_unix_local, is_unidentified_event,
-    join_windows_args, list_startup_backups, now_utc_iso8601, parse_lnk_shortcut,
-    parse_utc_iso8601, quarantine_meta_path, quote_windows_arg, restore_startup_backup,
-    save_startup_backup, sha256_hex, unresolved_frozen_event_indices, unresolved_frozen_incidents,
-    verify_authenticode, Config, DaemonStatus, DecoyCommand, DecoyCommandEnvelope,
-    DecoyEntryStatus, DecoyManager, DecoyManifest, DecoySpec, DecoyStatusSnapshot, EventAction,
-    EventRecord, LogStore, PathContext, PlantFileOutcome, ProtectionState, QuarantineMetadata,
-    RemoveOutcome, StartupBaseline, StartupDiff, StartupEntry, StartupSource, VerifyOutcome,
-    WhitelistSpec, MAX_WINDOWS_CMDLINE_CHARS,
+    join_windows_args, list_startup_backups, merge_and_prune_baseline, now_utc_iso8601,
+    parse_lnk_shortcut, parse_utc_iso8601, quarantine_meta_path, quote_windows_arg,
+    remove_entry_from_snapshots, restore_startup_backup, save_startup_backup, sha256_hex,
+    unresolved_frozen_event_indices, unresolved_frozen_incidents, verify_authenticode, Config,
+    DaemonStatus, DecoyCommand, DecoyCommandEnvelope, DecoyEntryStatus, DecoyManager,
+    DecoyManifest, DecoySpec, DecoyStatusSnapshot, EventAction, EventRecord, LogStore, PathContext,
+    PlantFileOutcome, ProtectionState, QuarantineMetadata, RemoveOutcome, StartupBaseline,
+    StartupDiff, StartupEntry, StartupSource, VerifyOutcome, WhitelistSpec,
+    MAX_WINDOWS_CMDLINE_CHARS,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -808,6 +809,71 @@ fn parse_lnk_shortcut_extracts_target_and_arguments_and_reflags_changes() {
         .reasons
         .iter()
         .any(|r| r.contains("PowerShell")));
+}
+
+#[test]
+fn merge_and_prune_baseline_drops_removed_so_readd_is_new_and_untrusted() {
+    let ctx = PathContext::with_env(std::collections::BTreeMap::<String, String>::new());
+    let fypostest = StartupEntry {
+        source: StartupSource::RegistryHkcuRun,
+        name: "FYPOSTest".to_string(),
+        command: r"C:\Temp\f.exe".to_string(),
+        executable_path: Some(r"C:\Temp\f.exe".to_string()),
+        sha256: Some("aaaa".to_string()),
+        signature_valid: Some(false),
+        signer: None,
+        target_path: None,
+        arguments: None,
+        trusted: true,
+    };
+    let keep = StartupEntry {
+        source: StartupSource::RegistryHklmRun,
+        name: "SecurityHealth".to_string(),
+        command: r"C:\Windows\System32\SecurityHealthSystray.exe".to_string(),
+        executable_path: Some(r"C:\Windows\System32\SecurityHealthSystray.exe".to_string()),
+        sha256: Some("bbbb".to_string()),
+        signature_valid: Some(true),
+        signer: Some("Microsoft Windows".to_string()),
+        target_path: None,
+        arguments: None,
+        trusted: true,
+    };
+
+    let base = StartupBaseline {
+        captured_at: "2026-12-27T08:00:00Z".to_string(),
+        entries: vec![fypostest.clone(), keep.clone()],
+    };
+    // FYPOSTest was removed from Windows.
+    let current = StartupBaseline {
+        captured_at: "2026-12-27T09:00:00Z".to_string(),
+        entries: vec![keep.clone()],
+    };
+
+    let pruned = merge_and_prune_baseline(&base, &current);
+    assert_eq!(pruned.entries.len(), 1);
+    assert_eq!(pruned.entries[0].name, "SecurityHealth");
+    assert!(pruned.entries[0].trusted);
+
+    // Later, FYPOSTest is re-added -> counts as NEW and UNTRUSTED (suspicious).
+    let mut readded_entry = fypostest;
+    readded_entry.trusted = false;
+    let readded_scan = StartupBaseline {
+        captured_at: "2026-12-27T10:00:00Z".to_string(),
+        entries: vec![keep, readded_entry.clone()],
+    };
+    let after_readd = diff_baselines(&pruned, &readded_scan, &ctx);
+    assert_eq!(after_readd.added.len(), 1);
+    assert_eq!(after_readd.added[0].name, "FYPOSTest");
+    assert!(!after_readd.added[0].trusted);
+    assert_eq!(after_readd.suspicious.len(), 1);
+
+    // Also verify remove_entry_from_snapshots clears an entry from both structs.
+    let mut b = readded_scan;
+    let mut d = after_readd;
+    remove_entry_from_snapshots(Some(&mut b), Some(&mut d), &readded_entry.key());
+    assert!(b.entries.iter().all(|e| e.name != "FYPOSTest"));
+    assert!(d.added.is_empty());
+    assert!(d.suspicious.is_empty());
 }
 
 #[test]

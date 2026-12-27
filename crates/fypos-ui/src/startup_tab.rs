@@ -3,9 +3,10 @@
 
 use eframe::egui::{self, RichText, ScrollArea, Stroke};
 use fypos_core::{
-    diff_baselines, format_utc_iso_as_local, list_startup_backups, scan_system_startup,
-    PathContext, StartupBackup, StartupBaseline, StartupDiff, StartupEntry, StartupSource,
-    STARTUP_BACKUP_DIR, STARTUP_BASELINE_PATH, STARTUP_DIFF_PATH,
+    diff_baselines, format_utc_iso_as_local, list_startup_backups, merge_and_prune_baseline,
+    remove_entry_from_snapshots, scan_system_startup, PathContext, StartupBackup, StartupBaseline,
+    StartupDiff, StartupEntry, StartupSource, STARTUP_BACKUP_DIR, STARTUP_BASELINE_PATH,
+    STARTUP_DIFF_PATH,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -99,21 +100,16 @@ impl StartupTab {
         let current = scan_system_startup(&self.path_ctx);
         match &self.baseline {
             None => {
-                if let Err(err) = crate::elevated::save_startup_baseline_elevated(&current) {
-                    return Some(classify_admin_error(
-                        "save startup baseline",
-                        &format!("{err:#}"),
-                    ));
-                }
                 // Run suspicious checks against EVERY entry in the first baseline too.
                 let diff = diff_baselines(&current, &current, &self.path_ctx);
                 let susp = diff.suspicious.len();
-                let res = if let Err(err) = crate::elevated::save_startup_diff_elevated(&diff) {
-                    Some(classify_admin_error(
+                if let Err(err) = crate::elevated::save_startup_scan_elevated(&current, &diff) {
+                    return Some(classify_admin_error(
                         "save startup scan",
                         &format!("{err:#}"),
-                    ))
-                } else if susp > 0 {
+                    ));
+                }
+                let res = if susp > 0 {
                     Some(AppNotice::alert(
                         format!(
                             "Initial scan found {susp} suspicious startup entr{}.",
@@ -133,23 +129,18 @@ impl StartupTab {
                 res
             }
             Some(base) => {
-                let mut merged = current;
-                // Preserve explicit user trust only when command and SHA-256 are unchanged.
-                for entry in &mut merged.entries {
-                    if let Some(old) = base.entries.iter().find(|b| b.key() == entry.key()) {
-                        if old.trusted && old.command == entry.command && old.sha256 == entry.sha256
-                        {
-                            entry.trusted = true;
-                        }
-                    }
-                }
-                let diff = diff_baselines(base, &merged, &self.path_ctx);
-                let res = if let Err(err) = crate::elevated::save_startup_diff_elevated(&diff) {
-                    Some(classify_admin_error(
+                // Drop removed entries from the baseline so re-adding one later counts as new & untrusted.
+                let pruned_baseline = merge_and_prune_baseline(base, &current);
+                let diff = diff_baselines(base, &pruned_baseline, &self.path_ctx);
+                if let Err(err) =
+                    crate::elevated::save_startup_scan_elevated(&pruned_baseline, &diff)
+                {
+                    return Some(classify_admin_error(
                         "save startup scan",
                         &format!("{err:#}"),
-                    ))
-                } else if !diff.suspicious.is_empty() {
+                    ));
+                }
+                let res = if !diff.suspicious.is_empty() {
                     Some(AppNotice::alert(
                         format!(
                             "Scan found {} suspicious startup entr{}.",
@@ -165,11 +156,13 @@ impl StartupTab {
                     ))
                 } else {
                     Some(AppNotice::success(format!(
-                        "Scan complete: {} added, {} modified, 0 suspicious.",
+                        "Scan complete: {} added, {} modified, {} removed.",
                         diff.added.len(),
-                        diff.modified.len()
+                        diff.modified.len(),
+                        diff.removed.len()
                     )))
                 };
+                self.baseline = Some(pruned_baseline);
                 self.diff = Some(diff);
                 res
             }
@@ -186,15 +179,14 @@ impl StartupTab {
         } else {
             base.entries.push(trusted_entry);
         }
-        if let Err(err) = crate::elevated::save_startup_baseline_elevated(&base) {
+        let diff = diff_baselines(&base, &base, &self.path_ctx);
+        if let Err(err) = crate::elevated::save_startup_scan_elevated(&base, &diff) {
             return Some(classify_admin_error(
                 "update startup baseline",
                 &format!("{err:#}"),
             ));
         }
-        self.baseline = Some(base.clone());
-        let diff = diff_baselines(&base, &base, &self.path_ctx);
-        let _ = crate::elevated::save_startup_diff_elevated(&diff);
+        self.baseline = Some(base);
         self.diff = Some(diff);
         Some(AppNotice::success(format!(
             "Trusted '{}'.",
@@ -205,20 +197,29 @@ impl StartupTab {
     fn disable_or_remove_entry(&mut self, entry: &StartupEntry) -> Option<AppNotice> {
         self.confirm_disable = None;
         let label = friendly_startup_name(&entry.name, entry.executable_path.as_deref());
+        let key = entry.key();
         match crate::elevated::disable_startup_entry_elevated(entry) {
             Ok(()) => {
                 self.reload();
-                let _ = self.scan_now();
+                remove_entry_from_snapshots(self.baseline.as_mut(), self.diff.as_mut(), &key);
                 Some(AppNotice::success(format!(
                     "Disabled/removed '{label}' (a restorable backup was saved)."
                 )))
             }
             Err(err) => {
+                let err_str = format!("{err:#}");
                 self.reload();
-                Some(classify_admin_error(
-                    &format!("disable '{label}'"),
-                    &format!("{err:#}"),
-                ))
+                if err_str.to_ascii_lowercase().contains("already removed") {
+                    remove_entry_from_snapshots(self.baseline.as_mut(), self.diff.as_mut(), &key);
+                    Some(AppNotice::success(format!(
+                        "Already removed: '{label}' was no longer present."
+                    )))
+                } else {
+                    Some(classify_admin_error(
+                        &format!("disable '{label}'"),
+                        &err_str,
+                    ))
+                }
             }
         }
     }
@@ -241,11 +242,20 @@ impl StartupTab {
     }
 
     fn build_display_rows(&self) -> Vec<DisplayStartupRow> {
+        let removed_keys: HashSet<(StartupSource, String)> = self
+            .diff
+            .as_ref()
+            .map(|d| d.removed.iter().map(StartupEntry::key).collect())
+            .unwrap_or_default();
+
         let mut by_key: std::collections::BTreeMap<(StartupSource, String), DisplayStartupRow> =
             std::collections::BTreeMap::new();
 
         if let Some(base) = &self.baseline {
             for e in &base.entries {
+                if removed_keys.contains(&e.key()) {
+                    continue;
+                }
                 by_key.insert(
                     e.key(),
                     DisplayStartupRow {
@@ -1137,5 +1147,50 @@ mod tests {
         assert_eq!(rows[0].bucket, RowBucket::Suspicious);
         assert_eq!(rows[1].entry.name, "SecurityHealth");
         assert_eq!(rows[1].bucket, RowBucket::Baseline);
+    }
+
+    #[test]
+    fn display_rows_hide_removed_entries_even_in_stale_baseline() {
+        let mut tab = StartupTab::new();
+        let removed = StartupEntry {
+            source: StartupSource::RegistryHkcuRun,
+            name: "FYPOSTest".to_string(),
+            command: r"C:\Temp\test.exe".to_string(),
+            executable_path: Some(r"C:\Temp\test.exe".to_string()),
+            sha256: Some("aaaa".to_string()),
+            signature_valid: Some(false),
+            signer: None,
+            target_path: None,
+            arguments: None,
+            trusted: false,
+        };
+        let live = StartupEntry {
+            source: StartupSource::RegistryHklmRun,
+            name: "SecurityHealth".to_string(),
+            command: r"C:\Windows\System32\SecurityHealthSystray.exe".to_string(),
+            executable_path: Some(r"C:\Windows\System32\SecurityHealthSystray.exe".to_string()),
+            sha256: Some("bbbb".to_string()),
+            signature_valid: Some(true),
+            signer: Some("Microsoft Windows".to_string()),
+            target_path: None,
+            arguments: None,
+            trusted: false,
+        };
+        tab.baseline = Some(StartupBaseline {
+            captured_at: "2026-12-27T08:00:00Z".to_string(),
+            entries: vec![removed.clone(), live],
+        });
+        tab.diff = Some(StartupDiff {
+            scanned_at: "2026-12-27T09:00:00Z".to_string(),
+            baseline_captured_at: "2026-12-27T08:00:00Z".to_string(),
+            added: vec![],
+            removed: vec![removed],
+            modified: vec![],
+            suspicious: vec![],
+        });
+
+        let rows = tab.build_display_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].entry.name, "SecurityHealth");
     }
 }

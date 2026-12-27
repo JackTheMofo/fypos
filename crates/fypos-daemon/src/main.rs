@@ -20,14 +20,14 @@ use fypos_core::config::{
 };
 use fypos_core::{
     can_always_allow_event, is_valid_sha256_hex, looks_like_absolute_windows_path,
-    normalize_exe_path, now_utc_iso8601, quarantine_meta_path, restore_startup_backup,
-    save_startup_backup, sha256_file, sha256_hex, AllowedProgram, AllowedProgramFileStatus,
-    AlwaysAllowRequest, Config, DaemonStatus, DecoyCommand, DecoyCommandEnvelope,
-    DecoyCommandResult, DecoyEntryStatus, DecoyManager, DecoyManifest, DecoySpec,
-    DecoyStatusSnapshot, EventAction, EventRecord, LogStore, PathContext, PlantFileOutcome,
-    QuarantineMetadata, RemoveOutcome, SelfCheckStatus, StartupBackup, StartupBaseline,
-    StartupDiff, StartupEntry, VerifyOutcome, WhitelistSpec, SELF_CHECK_STATUS_PATH,
-    STARTUP_BACKUP_DIR, STARTUP_BASELINE_PATH, STARTUP_DIFF_PATH,
+    normalize_exe_path, now_utc_iso8601, quarantine_meta_path, remove_entry_from_snapshots,
+    restore_startup_backup, save_startup_backup, sha256_file, sha256_hex, AllowedProgram,
+    AllowedProgramFileStatus, AlwaysAllowRequest, Config, DaemonStatus, DecoyCommand,
+    DecoyCommandEnvelope, DecoyCommandResult, DecoyEntryStatus, DecoyManager, DecoyManifest,
+    DecoySpec, DecoyStatusSnapshot, EventAction, EventRecord, LogStore, PathContext,
+    PlantFileOutcome, QuarantineMetadata, RemoveOutcome, SelfCheckStatus, StartupBackup,
+    StartupBaseline, StartupDiff, StartupEntry, StartupScanBundle, VerifyOutcome, WhitelistSpec,
+    SELF_CHECK_STATUS_PATH, STARTUP_BACKUP_DIR, STARTUP_BASELINE_PATH, STARTUP_DIFF_PATH,
 };
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -710,9 +710,32 @@ fn restore_quarantine_from_metadata(quarantined_path: &Path) -> Result<PathBuf> 
 #[cfg(windows)]
 windows_service::define_windows_service!(ffi_service_main, service_main);
 
-fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+fn extract_error_file_arg(raw_args: &[String]) -> (Option<PathBuf>, Vec<String>) {
+    if raw_args.first().map(String::as_str) == Some("--error-file") && raw_args.len() >= 2 {
+        return (Some(PathBuf::from(&raw_args[1])), raw_args[2..].to_vec());
+    }
+    (None, raw_args.to_vec())
+}
 
+fn write_error_file(path: &Path, err_msg: &str) {
+    if is_symlink_or_reparse(path) {
+        return;
+    }
+    let capped: String = err_msg.chars().take(4096).collect();
+    let _ = fs::write(path, capped);
+}
+
+fn main() -> Result<()> {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let (error_file, args) = extract_error_file_arg(&raw_args);
+    let res = dispatch_cli(&args);
+    if let (Err(ref err), Some(ref path)) = (&res, &error_file) {
+        write_error_file(path, &format!("{err:#}"));
+    }
+    res
+}
+
+fn dispatch_cli(args: &[String]) -> Result<()> {
     if args.first().map(String::as_str) == Some("--test-fire-child") {
         let target = args
             .get(1)
@@ -973,6 +996,25 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    if args.first().map(String::as_str) == Some("--save-startup-scan") {
+        ensure_admin("--save-startup-scan")?;
+        let src_path = PathBuf::from(
+            args.get(1)
+                .context("--save-startup-scan requires <json_path> <expected_sha256>")?,
+        );
+        let expected_sha = args
+            .get(2)
+            .context("--save-startup-scan requires <json_path> <expected_sha256>")?;
+        let bundle: StartupScanBundle =
+            read_verified_temp_json(&src_path, expected_sha, "StartupScanBundle")?;
+        Config::ensure_data_dirs()?;
+        bundle.baseline.save(STARTUP_BASELINE_PATH)?;
+        bundle.diff.save(STARTUP_DIFF_PATH)?;
+        lock_down_data_dir(DATA_DIR)?;
+        eprintln!("Saved startup baseline and diff.");
+        return Ok(());
+    }
+
     if args.first().map(String::as_str) == Some("--save-startup-diff") {
         ensure_admin("--save-startup-diff")?;
         let src_path = PathBuf::from(
@@ -1040,15 +1082,38 @@ fn main() -> Result<()> {
             .context("--disable-startup-entry requires <json_path> <expected_sha256>")?;
         let entry: StartupEntry = read_verified_temp_json(&src_path, expected_sha, "StartupEntry")?;
         Config::ensure_data_dirs()?;
+        if !startup_entry_exists(&entry) {
+            prune_entry_from_disk_snapshots(&entry);
+            lock_down_data_dir(DATA_DIR)?;
+            anyhow::bail!("Already removed: '{}' no longer exists.", entry.name);
+        }
         let backup = save_startup_backup(&entry, Path::new(STARTUP_BACKUP_DIR))?;
-        disable_startup_entry_admin(&entry)
-            .with_context(|| format!("backup retained as {}", backup.id))?;
-        lock_down_data_dir(DATA_DIR)?;
-        eprintln!(
-            "Disabled/removed '{}' (backup saved as {}).",
-            entry.name, backup.id
-        );
-        return Ok(());
+        match disable_startup_entry_admin(&entry) {
+            Ok(()) => {
+                prune_entry_from_disk_snapshots(&entry);
+                lock_down_data_dir(DATA_DIR)?;
+                eprintln!(
+                    "Disabled/removed '{}' (backup saved as {}).",
+                    entry.name, backup.id
+                );
+                return Ok(());
+            }
+            Err(err) => {
+                let err_str = format!("{err:#}");
+                if is_not_found_tool_error(&err_str) {
+                    let _ = fs::remove_file(
+                        Path::new(STARTUP_BACKUP_DIR).join(format!("{}.json", backup.id)),
+                    );
+                    if let Some(bak_file) = &backup.backup_file {
+                        let _ = fs::remove_file(bak_file);
+                    }
+                    prune_entry_from_disk_snapshots(&entry);
+                    lock_down_data_dir(DATA_DIR)?;
+                    anyhow::bail!("Already removed: '{}' no longer exists.", entry.name);
+                }
+                return Err(err.context(format!("backup retained as {}", backup.id)));
+            }
+        }
     }
 
     if args.first().map(String::as_str) == Some("--uninstall-autostart") {
@@ -1136,6 +1201,77 @@ fn main() -> Result<()> {
     run_as_service()
 }
 
+fn prune_entry_from_disk_snapshots(entry: &StartupEntry) {
+    let key = entry.key();
+    let mut base = StartupBaseline::load(STARTUP_BASELINE_PATH).ok();
+    let mut diff = StartupDiff::load(STARTUP_DIFF_PATH).ok();
+    remove_entry_from_snapshots(base.as_mut(), diff.as_mut(), &key);
+    if let Some(b) = base {
+        let _ = b.save(STARTUP_BASELINE_PATH);
+    }
+    if let Some(d) = diff {
+        let _ = d.save(STARTUP_DIFF_PATH);
+    }
+}
+
+fn startup_entry_exists(entry: &StartupEntry) -> bool {
+    use fypos_core::StartupSource;
+    match entry.source {
+        StartupSource::RegistryHkcuRun => Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                &entry.name,
+            ])
+            .output()
+            .is_ok_and(|o| o.status.success()),
+        StartupSource::RegistryHkcuRunOnce => Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce",
+                "/v",
+                &entry.name,
+            ])
+            .output()
+            .is_ok_and(|o| o.status.success()),
+        StartupSource::RegistryHklmRun => Command::new("reg")
+            .args([
+                "query",
+                r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                &entry.name,
+            ])
+            .output()
+            .is_ok_and(|o| o.status.success()),
+        StartupSource::RegistryHklmRunOnce => Command::new("reg")
+            .args([
+                "query",
+                r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce",
+                "/v",
+                &entry.name,
+            ])
+            .output()
+            .is_ok_and(|o| o.status.success()),
+        StartupSource::StartupFolderUser | StartupSource::StartupFolderProgramData => {
+            Path::new(&entry.command).exists()
+        }
+        StartupSource::ScheduledTask => Command::new("schtasks")
+            .args(["/Query", "/TN", &entry.name])
+            .output()
+            .is_ok_and(|o| o.status.success()),
+    }
+}
+
+fn is_not_found_tool_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("unable to find")
+        || lower.contains("cannot find")
+        || lower.contains("does not exist")
+        || lower.contains("not found")
+        || lower.contains("already removed")
+}
+
 fn delete_reg_value_admin(key: &str, value_name: &str) -> Result<()> {
     let out = Command::new("reg")
         .args(["delete", key, "/v", value_name, "/f"])
@@ -1145,8 +1281,13 @@ fn delete_reg_value_admin(key: &str, value_name: &str) -> Result<()> {
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let detail = if !stderr.is_empty() { stderr } else { stdout };
+    if is_not_found_tool_error(&detail) {
+        anyhow::bail!("Already removed: registry value '{value_name}' no longer exists.");
+    }
     let code = out.status.code().unwrap_or(1);
-    anyhow::bail!("reg.exe exited with code {code}: {stderr}");
+    anyhow::bail!("reg.exe exited with code {code}: {detail}");
 }
 
 fn disable_startup_entry_admin(entry: &StartupEntry) -> Result<()> {
@@ -1184,8 +1325,16 @@ fn disable_startup_entry_admin(entry: &StartupEntry) -> Result<()> {
                 return Ok(());
             }
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            if is_not_found_tool_error(&detail) {
+                anyhow::bail!(
+                    "Already removed: scheduled task '{}' no longer exists.",
+                    entry.name
+                );
+            }
             let code = out.status.code().unwrap_or(1);
-            anyhow::bail!("schtasks.exe exited with code {code}: {stderr}");
+            anyhow::bail!("schtasks.exe exited with code {code}: {detail}");
         }
     }
 }
@@ -2281,5 +2430,26 @@ mod tests {
         assert_eq!(missing.get(&key), Some(&AllowedProgramFileStatus::Missing));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_error_file_arg_and_not_found_detection() {
+        let args = vec![
+            "--error-file".to_string(),
+            r"C:\Temp\err.txt".to_string(),
+            "--disable-startup-entry".to_string(),
+            "a.json".to_string(),
+        ];
+        let (err_file, rest) = extract_error_file_arg(&args);
+        assert_eq!(err_file, Some(PathBuf::from(r"C:\Temp\err.txt")));
+        assert_eq!(rest, vec!["--disable-startup-entry", "a.json"]);
+
+        assert!(is_not_found_tool_error(
+            "ERROR: The system was unable to find the specified registry key or value."
+        ));
+        assert!(is_not_found_tool_error(
+            "ERROR: The specified task name \"FYPOSTest\" does not exist in the system."
+        ));
+        assert!(!is_not_found_tool_error("ERROR: Access is denied."));
     }
 }

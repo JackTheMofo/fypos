@@ -35,8 +35,9 @@ pub use log_store::{
 pub use signature::{verify_authenticode, SignatureInfo, SignatureKind};
 pub use startup::{
     assess_suspicious_entry, diff_baselines, extract_executable_path, list_startup_backups,
-    parse_lnk_shortcut, resolve_lnk_shortcut, restore_startup_backup, save_startup_backup,
-    scan_system_startup, LnkTarget, StartupBackup, StartupBaseline, StartupDiff, StartupEntry,
-    StartupMode, StartupSource, SuspiciousEntry, STARTUP_BACKUP_DIR, STARTUP_BASELINE_PATH,
+    merge_and_prune_baseline, parse_lnk_shortcut, remove_entry_from_snapshots,
+    resolve_lnk_shortcut, restore_startup_backup, save_startup_backup, scan_system_startup,
+    LnkTarget, StartupBackup, StartupBaseline, StartupDiff, StartupEntry, StartupMode,
+    StartupScanBundle, StartupSource, SuspiciousEntry, STARTUP_BACKUP_DIR, STARTUP_BASELINE_PATH,
     STARTUP_DIFF_PATH,
 };

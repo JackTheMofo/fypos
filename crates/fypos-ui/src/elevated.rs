@@ -3,8 +3,9 @@
 
 use anyhow::{Context, Result};
 use fypos_core::{
-    check_windows_cmdline_len, run_elevated, sha256_hex, AlwaysAllowRequest, Config,
-    DecoyCommandEnvelope, DecoyManifest, EventRecord, StartupBaseline, StartupDiff, StartupEntry,
+    check_windows_cmdline_len, is_symlink_or_reparse, run_elevated, sha256_hex, AlwaysAllowRequest,
+    Config, DecoyCommandEnvelope, DecoyManifest, EventRecord, StartupBaseline, StartupDiff,
+    StartupEntry, StartupScanBundle,
 };
 use serde::Serialize;
 use std::fs::{self, OpenOptions};
@@ -64,43 +65,90 @@ fn invoke_verified_temp_helper<T: Serialize>(flag: &str, prefix: &str, value: &T
 }
 
 /// Run a `fypos-daemon.exe` subcommand elevated (directly if already admin, or via UAC `runas`).
+///
+/// When `wait == true`, passes `--error-file <temp_path>` so real failure reasons cross the
+/// UAC elevation boundary instead of collapsing to `"elevated helper exited with code 1"`.
 pub fn run_daemon_elevated(args: &[&str], wait: bool) -> Result<()> {
     let exe = daemon_exe()?;
-    check_windows_cmdline_len(&exe, args)?;
-    run_elevated(&exe, args, wait)
+    if !wait {
+        check_windows_cmdline_len(&exe, args)?;
+        return run_elevated(&exe, args, false);
+    }
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let err_path =
+        std::env::temp_dir().join(format!("fypos-err-{}-{nonce}.txt", std::process::id()));
+    let err_str = err_path.to_string_lossy().to_string();
+
+    let mut full_args: Vec<&str> = Vec::with_capacity(args.len() + 2);
+    full_args.push("--error-file");
+    full_args.push(&err_str);
+    full_args.extend_from_slice(args);
+
+    check_windows_cmdline_len(&exe, &full_args)?;
+    let res = run_elevated(&exe, &full_args, true);
+    let reason = read_helper_error_file(&err_path);
+    let _ = fs::remove_file(&err_path);
+
+    match res {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if let Some(real_reason) = reason {
+                let err_text = format!("{err:#}");
+                if err_text
+                    .to_ascii_lowercase()
+                    .contains("uac prompt was cancelled")
+                {
+                    Err(err)
+                } else {
+                    anyhow::bail!("{real_reason}")
+                }
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+fn read_helper_error_file(path: &Path) -> Option<String> {
+    if !path.exists() || is_symlink_or_reparse(path) {
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 /// Save `config.toml` through the elevated daemon helper using a hex-encoded JSON argument
 /// (no temp-file swap window). Fails clearly if the payload would exceed Windows command-line limits.
 pub fn save_config_elevated(config: &Config) -> Result<()> {
-    let exe = daemon_exe()?;
     let json = serde_json::to_vec(config).context("failed to serialize config")?;
     let payload = encode_hex(&json);
-    check_windows_cmdline_len(&exe, &["--save-config-hex", &payload])
-        .context("config.toml is too large to pass via elevated command line")?;
-    run_elevated(&exe, &["--save-config-hex", &payload], true)
+    run_daemon_elevated(&["--save-config-hex", &payload], true)
+        .context("config.toml is too large or failed to save")
 }
 
 /// Atomically execute "Always allow" in ONE UAC prompt: verify hash, resume if live,
 /// remove firewall block, update `config.toml`, append `Trusted` event, and lock ACLs.
 pub fn always_allow_elevated(req: &AlwaysAllowRequest) -> Result<()> {
-    let exe = daemon_exe()?;
     let json = serde_json::to_vec(req).context("failed to serialize always-allow request")?;
     let payload = encode_hex(&json);
-    check_windows_cmdline_len(&exe, &["--always-allow-hex", &payload])
-        .context("always-allow request is too large to pass via elevated command line")?;
-    run_elevated(&exe, &["--always-allow-hex", &payload], true)
+    run_daemon_elevated(&["--always-allow-hex", &payload], true)
 }
 
 /// Append one UI-permitted `EventRecord` (`trusted` with path + SHA-256) to `events.jsonl`.
 #[allow(dead_code)]
 pub fn append_event_elevated(event: &EventRecord) -> Result<()> {
-    let exe = daemon_exe()?;
     let json = serde_json::to_vec(event).context("failed to serialize event")?;
     let payload = encode_hex(&json);
-    check_windows_cmdline_len(&exe, &["--append-event-hex", &payload])
-        .context("event record is too large to pass via elevated command line")?;
-    run_elevated(&exe, &["--append-event-hex", &payload], true)
+    run_daemon_elevated(&["--append-event-hex", &payload], true)
 }
 
 /// Execute a decoy command exclusively inside `fypos-daemon` (forwarded to the live
@@ -122,14 +170,13 @@ pub fn save_manifest_elevated(manifest: &DecoyManifest) -> Result<()> {
     invoke_verified_temp_helper("--save-manifest", "manifest", manifest)
 }
 
-/// Save `startup_baseline.json` through the elevated daemon helper with SHA-256 verification.
-pub fn save_startup_baseline_elevated(baseline: &StartupBaseline) -> Result<()> {
-    invoke_verified_temp_helper("--save-startup-baseline", "startup-baseline", baseline)
-}
-
-/// Save `startup_diff.json` through the elevated daemon helper with SHA-256 verification.
-pub fn save_startup_diff_elevated(diff: &StartupDiff) -> Result<()> {
-    invoke_verified_temp_helper("--save-startup-diff", "startup-diff", diff)
+/// Save both `startup_baseline.json` and `startup_diff.json` in one elevated UAC step.
+pub fn save_startup_scan_elevated(baseline: &StartupBaseline, diff: &StartupDiff) -> Result<()> {
+    let bundle = StartupScanBundle {
+        baseline: baseline.clone(),
+        diff: diff.clone(),
+    };
+    invoke_verified_temp_helper("--save-startup-scan", "startup-scan", &bundle)
 }
 
 /// Current FYPOS autostart installation state (checked read-only, no UAC needed).

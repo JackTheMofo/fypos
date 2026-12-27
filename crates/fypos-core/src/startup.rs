@@ -353,6 +353,64 @@ fn write_json_pretty<T: Serialize>(path: &Path, value: &T, label: &str) -> Resul
 // Diffing and suspicious-entry heuristics (pure & unit-testable)
 // ---------------------------------------------------------------------------
 
+/// Combined baseline + diff persisted atomically in one elevated helper call.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StartupScanBundle {
+    pub baseline: StartupBaseline,
+    pub diff: StartupDiff,
+}
+
+/// Build the updated baseline from the current live scan, dropping any entries that no longer
+/// exist on Windows while preserving `trusted: true` ONLY for unchanged entries.
+///
+/// Dropping removed entries ensures that if a removed entry is later re-added, it is detected
+/// as **new and untrusted**.
+pub fn merge_and_prune_baseline(
+    previous: &StartupBaseline,
+    current: &StartupBaseline,
+) -> StartupBaseline {
+    let prev_map: BTreeMap<(StartupSource, String), &StartupEntry> =
+        previous.entries.iter().map(|e| (e.key(), e)).collect();
+    let entries = current
+        .entries
+        .iter()
+        .map(|entry| {
+            let mut updated = entry.clone();
+            if let Some(old) = prev_map.get(&entry.key()) {
+                let unchanged = old.command == entry.command
+                    && old.sha256 == entry.sha256
+                    && old.target_path == entry.target_path
+                    && old.arguments == entry.arguments;
+                updated.trusted = old.trusted && unchanged;
+            } else {
+                updated.trusted = false;
+            }
+            updated
+        })
+        .collect();
+    StartupBaseline {
+        captured_at: current.captured_at.clone(),
+        entries,
+    }
+}
+
+/// Remove a specific entry from in-memory baseline/diff snapshots (e.g. after removal or when
+/// discovered already removed on disk).
+pub fn remove_entry_from_snapshots(
+    baseline: Option<&mut StartupBaseline>,
+    diff: Option<&mut StartupDiff>,
+    key: &(StartupSource, String),
+) {
+    if let Some(base) = baseline {
+        base.entries.retain(|e| &e.key() != key);
+    }
+    if let Some(d) = diff {
+        d.added.retain(|e| &e.key() != key);
+        d.modified.retain(|(_, new_e)| &new_e.key() != key);
+        d.suspicious.retain(|s| &s.entry.key() != key);
+    }
+}
+
 /// Compare `current` against `baseline` and flag suspicious added/modified entries.
 pub fn diff_baselines(
     baseline: &StartupBaseline,
