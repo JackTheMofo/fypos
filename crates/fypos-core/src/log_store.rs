@@ -93,6 +93,8 @@ pub enum EventAction {
     Quarantined,
     Resumed,
     Trusted,
+    DecoyRestored,
+    DecoyRestorePaused,
 }
 
 /// A single detection or resolution record stored in `events.jsonl`.
@@ -213,7 +215,12 @@ pub fn is_valid_sha256_hex(hash: &str) -> bool {
 
 /// Return `true` when an event does not identify a concrete executable path and name.
 pub fn is_unidentified_event(ev: &EventRecord) -> bool {
-    if ev.decoy_touched == "whitelist-load-error" {
+    if ev.decoy_touched == "whitelist-load-error"
+        || matches!(
+            ev.action,
+            EventAction::DecoyRestored | EventAction::DecoyRestorePaused
+        )
+    {
         return false;
     }
     let name_trimmed = ev.process_name.trim();
@@ -249,7 +256,13 @@ pub fn event_display_program_label(ev: &EventRecord) -> String {
 /// Return `true` only when an event carries BOTH a concrete absolute executable path
 /// AND a valid SHA-256 digest, making it eligible for "Always allow".
 pub fn can_always_allow_event(ev: &EventRecord) -> bool {
-    if ev.decoy_touched == "whitelist-load-error" || is_unidentified_event(ev) {
+    if ev.decoy_touched == "whitelist-load-error"
+        || matches!(
+            ev.action,
+            EventAction::DecoyRestored | EventAction::DecoyRestorePaused
+        )
+        || is_unidentified_event(ev)
+    {
         return false;
     }
     ev.sha256.as_deref().is_some_and(is_valid_sha256_hex)
@@ -270,6 +283,8 @@ pub fn collapse_duplicate_events(events_newest_first: &[EventRecord]) -> Vec<Dis
                 EventAction::Quarantined => 3,
                 EventAction::Resumed => 4,
                 EventAction::Trusted => 5,
+                EventAction::DecoyRestored => 6,
+                EventAction::DecoyRestorePaused => 7,
             };
             let key = (
                 ev.pid,
@@ -516,6 +531,19 @@ pub fn now_local_display() -> String {
 #[cfg(not(windows))]
 pub fn now_local_display() -> String {
     now_utc_iso8601().replace('T', " ").replace('Z', " UTC")
+}
+
+/// Return the current local calendar date formatted as `YYYY-MM-DD`.
+#[cfg(windows)]
+pub fn now_local_date() -> String {
+    let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!("{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay)
+}
+
+#[cfg(not(windows))]
+pub fn now_local_date() -> String {
+    let iso = now_utc_iso8601();
+    iso.get(..10).unwrap_or(&iso).to_string()
 }
 
 /// Convert a UTC ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SSZ`) into local `YYYY-MM-DD HH:MM:SS`.

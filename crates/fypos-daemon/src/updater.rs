@@ -11,8 +11,8 @@ use std::process::Command;
 
 use crate::notify::Notifier;
 
-/// Default GitHub repository slug (`<owner>/fypos-rs`). Override via `FYPOS_GITHUB_REPO`.
-pub const DEFAULT_GITHUB_REPO: &str = "JackTheMofo/fypos-rs";
+/// Default GitHub repository slug (`<owner>/fypos`). Override via `FYPOS_GITHUB_REPO`.
+pub const DEFAULT_GITHUB_REPO: &str = "JackTheMofo/fypos";
 
 /// Metadata for a release asset returned by the GitHub Releases API.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -179,10 +179,19 @@ mod tests {
     }
 
     #[test]
+    fn default_repo_uses_fypos_slug() {
+        assert_eq!(DEFAULT_GITHUB_REPO, "JackTheMofo/fypos");
+        assert_eq!(
+            Updater::new(true).with_repo(DEFAULT_GITHUB_REPO).api_url(),
+            "https://api.github.com/repos/JackTheMofo/fypos/releases/latest"
+        );
+    }
+
+    #[test]
     fn parses_release_json_and_checksums() {
         let json = r#"{
             "tag_name": "v1.0.0",
-            "html_url": "https://github.com/JackTheMofo/fypos-rs/releases/tag/v1.0.0",
+            "html_url": "https://github.com/JackTheMofo/fypos/releases/tag/v1.0.0",
             "assets": [
                 {"name": "fypos-daemon.exe", "browser_download_url": "https://example.invalid/fypos-daemon.exe"},
                 {"name": "SHA256SUMS.txt", "browser_download_url": "https://example.invalid/SHA256SUMS.txt"}

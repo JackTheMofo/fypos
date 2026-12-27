@@ -363,6 +363,17 @@ pub struct StartupScanBundle {
     pub diff: StartupDiff,
 }
 
+/// Request sent from the non-elevated UI to the elevated daemon helper so current-user
+/// entries stay tied to the logged-in user while machine-wide tasks are read with admin rights.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StartupScanRequest {
+    pub user_entries: Vec<StartupEntry>,
+    #[serde(default)]
+    pub user_env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_baseline: Option<StartupBaseline>,
+}
+
 /// Build the updated baseline from the current live scan, dropping any entries that no longer
 /// exist on Windows while preserving `trusted: true` ONLY for unchanged entries.
 ///
@@ -507,8 +518,175 @@ pub fn is_trusted_fypos_task(entry: &StartupEntry) -> bool {
     has_daemon_flag && crate::config::is_installed_fypos_daemon_path(Path::new(exe_str))
 }
 
+/// Normalize a startup executable path before checking existence or folder permissions:
+/// strips surrounding quotes (before and after env expansion), expands `%VAR%` environment
+/// variables, strips Windows `\\?\` / `\\?\UNC\` extended-length prefixes, and turns `/` into `\`.
+pub fn normalize_startup_exe_path(raw: &str, ctx: &PathContext) -> Option<String> {
+    let mut s = raw.trim().to_string();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(stripped) = s.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+        s = stripped.trim().to_string();
+    }
+    s = ctx.expand_env(&s);
+    if let Some(stripped) = s.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+        s = stripped.trim().to_string();
+    }
+    s = s.replace('/', "\\");
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        s = format!(r"\\{rest}");
+    } else if let Some(rest) = s.strip_prefix(r"\\?\unc\") {
+        s = format!(r"\\{rest}");
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        s = rest.to_string();
+    }
+    let s = s.trim();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+/// Pure check deciding whether a missing program path sits in an admin-only folder.
+///
+/// Rejects known user-writable locations immediately; otherwise inspects the provided
+/// `icacls` output and fails safe (`false`) when ACLs cannot be verified.
+pub fn is_admin_only_missing_path_with_acl(
+    path_str: &str,
+    ctx: &PathContext,
+    icacls_stdout: Option<&str>,
+) -> bool {
+    let Some(norm) = normalize_startup_exe_path(path_str, ctx) else {
+        return false;
+    };
+    let parent = match Path::new(&norm).parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => return false,
+    };
+    let lower_parent = ensure_trailing_slash(&parent.to_string_lossy().to_ascii_lowercase());
+
+    // Any known user-writable location is never admin-only (something could be placed there later).
+    for marker in [
+        "\\users\\",
+        "\\temp\\",
+        "\\tmp\\",
+        "\\downloads\\",
+        "\\desktop\\",
+        "\\target\\debug\\",
+        "\\target\\release\\",
+        "\\programdata\\",
+    ] {
+        if lower_parent.contains(marker) {
+            return false;
+        }
+    }
+    for var in ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"] {
+        if let Some(val) = ctx.get_var(var) {
+            let root = ensure_trailing_slash(&val.replace('/', "\\").to_ascii_lowercase());
+            if lower_parent.starts_with(&root) {
+                return false;
+            }
+        }
+    }
+
+    match icacls_stdout {
+        Some(stdout) => !crate::config::icacls_grants_standard_user_write(stdout),
+        None => false,
+    }
+}
+
+/// Check whether a missing program path sits in an admin-only folder by checking user-writable
+/// markers and running `icacls` on the nearest existing ancestor directory.
+pub fn is_admin_only_missing_path(path_str: &str, ctx: &PathContext) -> bool {
+    let Some(norm) = normalize_startup_exe_path(path_str, ctx) else {
+        return false;
+    };
+    // Fast fail for known user-writable paths before touching the filesystem or spawning icacls.
+    if !is_admin_only_missing_path_with_acl(&norm, ctx, Some("")) {
+        return false;
+    }
+
+    #[cfg(windows)]
+    {
+        let mut cur = Path::new(&norm).parent();
+        while let Some(dir) = cur {
+            if dir.as_os_str().is_empty() {
+                break;
+            }
+            if dir.exists() {
+                if crate::config::is_symlink_or_reparse(dir) {
+                    return false;
+                }
+                let Ok(out) = std::process::Command::new("icacls").arg(dir).output() else {
+                    return false;
+                };
+                if !out.status.success() {
+                    return false;
+                }
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                return is_admin_only_missing_path_with_acl(&norm, ctx, Some(&stdout));
+            }
+            cur = dir.parent();
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Return the normalized executable/target path for a startup entry, handling quotes,
+/// environment variables, and `\\?\` extended-length prefixes.
+fn resolved_entry_exe_path(entry: &StartupEntry, ctx: &PathContext) -> Option<String> {
+    let expanded_cmd = ctx.expand_env(&entry.command);
+    let candidate = entry
+        .target_path
+        .as_deref()
+        .or(entry.executable_path.as_deref())
+        .and_then(|p| normalize_startup_exe_path(p, ctx))
+        .or_else(|| {
+            extract_executable_path(&expanded_cmd).and_then(|p| normalize_startup_exe_path(&p, ctx))
+        });
+    candidate
+}
+
+/// Return `true` when a startup entry points to a missing program in an admin-only folder
+/// (so the UI can display a neutral `"Leftover: program not found"` label).
+pub fn is_missing_admin_only_leftover(entry: &StartupEntry, ctx: &PathContext) -> bool {
+    if entry.signature_valid.is_some() || is_trusted_fypos_task(entry) {
+        return false;
+    }
+    let Some(exe) = resolved_entry_exe_path(entry, ctx) else {
+        return false;
+    };
+    !Path::new(&exe).exists() && is_admin_only_missing_path(&exe, ctx)
+}
+
 /// Evaluate heuristics on a startup entry and return all matching suspicion reasons.
 pub fn assess_suspicious_entry(entry: &StartupEntry, ctx: &PathContext) -> Vec<String> {
+    assess_suspicious_entry_inner(entry, ctx, None, None)
+}
+
+/// Deterministic variant of [`assess_suspicious_entry`] for tests (explicit missing status and
+/// optional `icacls` output).
+pub fn assess_suspicious_entry_with_acl(
+    entry: &StartupEntry,
+    ctx: &PathContext,
+    program_is_missing: bool,
+    icacls_stdout: Option<&str>,
+) -> Vec<String> {
+    assess_suspicious_entry_inner(entry, ctx, Some(program_is_missing), icacls_stdout)
+}
+
+fn assess_suspicious_entry_inner(
+    entry: &StartupEntry,
+    ctx: &PathContext,
+    missing_override: Option<bool>,
+    icacls_override: Option<&str>,
+) -> Vec<String> {
     if is_trusted_fypos_task(entry) {
         return Vec::new();
     }
@@ -532,12 +710,7 @@ pub fn assess_suspicious_entry(entry: &StartupEntry, ctx: &PathContext) -> Vec<S
     };
     let cmd_args_lower = combined_cmd.to_ascii_lowercase();
     let cmd_lower = cmd_args_lower.replace('/', "\\");
-    let exe_expanded = entry
-        .target_path
-        .as_deref()
-        .or(entry.executable_path.as_deref())
-        .map(|p| ctx.expand_env(p))
-        .or_else(|| extract_executable_path(&expanded_cmd));
+    let exe_expanded = resolved_entry_exe_path(entry, ctx);
     let exe_lower = exe_expanded
         .as_deref()
         .map(|p| p.replace('/', "\\").to_ascii_lowercase())
@@ -607,15 +780,31 @@ pub fn assess_suspicious_entry(entry: &StartupEntry, ctx: &PathContext) -> Vec<S
         }
     }
 
-    // 3. Missing or invalid Authenticode signature.
+    // 3. Missing or invalid Authenticode signature (distinguish missing programs from bad/failed verification).
     match entry.signature_valid {
         Some(false) => {
             reasons.push("lacks a valid Authenticode signature".to_string());
         }
-        None if exe_expanded.is_some() => {
-            reasons.push("Authenticode signature could not be verified".to_string());
+        None => {
+            if let Some(ref exe) = exe_expanded {
+                let is_missing = missing_override.unwrap_or_else(|| !Path::new(exe).exists());
+                if is_missing {
+                    let admin_only = match icacls_override {
+                        Some(_) => is_admin_only_missing_path_with_acl(exe, ctx, icacls_override),
+                        None => is_admin_only_missing_path(exe, ctx),
+                    };
+                    if !admin_only {
+                        reasons.push(
+                            "program not found in a user-writable folder (another program could be placed there later)"
+                                .to_string(),
+                        );
+                    }
+                } else {
+                    reasons.push("Authenticode signature could not be verified".to_string());
+                }
+            }
         }
-        _ => {}
+        Some(true) => {}
     }
 
     reasons
@@ -677,16 +866,14 @@ pub fn scan_system_startup(ctx: &PathContext) -> StartupBaseline {
     scan_system_startup_with_stats(ctx).0
 }
 
-/// Like [`scan_system_startup`], also returning how many scheduled task files/folders could not
-/// be read (e.g. because administrator permission is required).
-pub fn scan_system_startup_with_stats(ctx: &PathContext) -> (StartupBaseline, usize) {
+/// Scan only current-user startup sources (`HKCU` Run/RunOnce and user Startup folder).
+///
+/// Run this in the logged-in user's session so UAC elevation with a different admin account
+/// never substitutes the admin's `HKCU` or `%APPDATA%`.
+pub fn scan_current_user_startup(ctx: &PathContext) -> Vec<StartupEntry> {
     let mut entries = Vec::new();
-    let mut unreadable_tasks = 0usize;
-
     #[cfg(windows)]
-    scan_registry_run_keys(ctx, &mut entries);
-
-    // User & ProgramData Startup folders.
+    scan_registry_run_keys(ctx, true, false, &mut entries);
     if let Some(appdata) = ctx.get_var("APPDATA") {
         let user_dir =
             PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs\Startup");
@@ -697,6 +884,16 @@ pub fn scan_system_startup_with_stats(ctx: &PathContext) -> (StartupBaseline, us
             &mut entries,
         );
     }
+    entries
+}
+
+/// Scan machine-wide startup sources (`HKLM` Run/RunOnce, `ProgramData` Startup folder, and
+/// Scheduled Tasks under `%SystemRoot%\System32\Tasks`).
+pub fn scan_machine_startup_with_stats(ctx: &PathContext) -> (Vec<StartupEntry>, usize) {
+    let mut entries = Vec::new();
+    let mut unreadable_tasks = 0usize;
+    #[cfg(windows)]
+    scan_registry_run_keys(ctx, false, true, &mut entries);
     if let Some(program_data) = ctx.get_var("ProgramData") {
         let common_dir =
             PathBuf::from(program_data).join(r"Microsoft\Windows\Start Menu\Programs\Startup");
@@ -707,8 +904,6 @@ pub fn scan_system_startup_with_stats(ctx: &PathContext) -> (StartupBaseline, us
             &mut entries,
         );
     }
-
-    // Scheduled Tasks XML definitions under C:\Windows\System32\Tasks.
     let sysroot = ctx.get_var("SystemRoot").unwrap_or(r"C:\Windows");
     let tasks_dir = PathBuf::from(sysroot).join(r"System32\Tasks");
     scan_scheduled_tasks_dir(
@@ -718,12 +913,29 @@ pub fn scan_system_startup_with_stats(ctx: &PathContext) -> (StartupBaseline, us
         &mut entries,
         &mut unreadable_tasks,
     );
+    (entries, unreadable_tasks)
+}
 
+/// Merge current-user entries (from the logged-in user) with machine-wide entries (from an
+/// elevated scan) into a single [`StartupBaseline`].
+pub fn merge_startup_scans(
+    mut user_entries: Vec<StartupEntry>,
+    machine_entries: Vec<StartupEntry>,
+) -> StartupBaseline {
+    user_entries.extend(machine_entries);
+    StartupBaseline {
+        captured_at: now_utc_iso8601(),
+        entries: user_entries,
+    }
+}
+
+/// Like [`scan_system_startup`], also returning how many scheduled task files/folders could not
+/// be read (e.g. because administrator permission is required).
+pub fn scan_system_startup_with_stats(ctx: &PathContext) -> (StartupBaseline, usize) {
+    let user_entries = scan_current_user_startup(ctx);
+    let (machine_entries, unreadable_tasks) = scan_machine_startup_with_stats(ctx);
     (
-        StartupBaseline {
-            captured_at: now_utc_iso8601(),
-            entries,
-        },
+        merge_startup_scans(user_entries, machine_entries),
         unreadable_tasks,
     )
 }
@@ -928,14 +1140,19 @@ fn build_entry(
     ctx: &PathContext,
 ) -> StartupEntry {
     let expanded_cmd = ctx.expand_env(&command);
-    let raw_exe = extract_executable_path(&expanded_cmd);
+    let raw_exe =
+        extract_executable_path(&expanded_cmd).and_then(|p| normalize_startup_exe_path(&p, ctx));
 
     // Resolve `.lnk` shortcuts so signature, hash, path, and arguments reflect the real target.
     let (executable_path, target_path, arguments) = if let Some(ref exe) = raw_exe {
         if exe.to_ascii_lowercase().ends_with(".lnk") {
             if let Some(lnk) = resolve_lnk_shortcut(Path::new(exe)) {
-                let resolved_exe = lnk.target_path.clone().or_else(|| raw_exe.clone());
-                (resolved_exe, lnk.target_path, lnk.arguments)
+                let norm_target = lnk
+                    .target_path
+                    .as_deref()
+                    .and_then(|t| normalize_startup_exe_path(t, ctx));
+                let resolved_exe = norm_target.clone().or_else(|| raw_exe.clone());
+                (resolved_exe, norm_target, lnk.arguments)
             } else {
                 (raw_exe, None, None)
             }
@@ -1134,7 +1351,12 @@ fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn scan_registry_run_keys(ctx: &PathContext, out: &mut Vec<StartupEntry>) {
+fn scan_registry_run_keys(
+    ctx: &PathContext,
+    include_hkcu: bool,
+    include_hklm: bool,
+    out: &mut Vec<StartupEntry>,
+) {
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
     use windows::Win32::System::Registry::{
@@ -1144,28 +1366,35 @@ fn scan_registry_run_keys(ctx: &PathContext, out: &mut Vec<StartupEntry>) {
 
     let targets = [
         (
+            include_hkcu,
             HKEY_CURRENT_USER,
             r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
             StartupSource::RegistryHkcuRun,
         ),
         (
+            include_hkcu,
             HKEY_CURRENT_USER,
             r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce",
             StartupSource::RegistryHkcuRunOnce,
         ),
         (
+            include_hklm,
             HKEY_LOCAL_MACHINE,
             r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
             StartupSource::RegistryHklmRun,
         ),
         (
+            include_hklm,
             HKEY_LOCAL_MACHINE,
             r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce",
             StartupSource::RegistryHklmRunOnce,
         ),
     ];
 
-    for (root, subkey, source) in targets {
+    for (enabled, root, subkey, source) in targets {
+        if !enabled {
+            continue;
+        }
         let wide_key: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
         let mut hkey = HKEY::default();
         if unsafe {

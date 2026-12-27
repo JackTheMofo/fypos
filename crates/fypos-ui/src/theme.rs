@@ -583,6 +583,7 @@ pub enum NoticeKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoticeAction {
     OpenStartupFlagged,
+    OpenDecoys,
 }
 
 /// Result returned by [`render_app_notice`].

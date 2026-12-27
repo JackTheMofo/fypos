@@ -7,6 +7,8 @@
 
 /// Application User Model ID used when dispatching Windows Toast notifications.
 const TOAST_APP_ID: &str = "FYPOS";
+const DECOY_RESTORED_TOAST_BODY: &str =
+    "Restored a decoy you or a program deleted. To remove it for good, disarm it in FYPOS.";
 
 #[derive(Debug, Clone)]
 pub struct Notifier {
@@ -46,6 +48,21 @@ impl Notifier {
         self.send_toast(
             "FYPOS: Suspicious Startup Entry",
             &format!("{entry_name} ({source}) — {summary}"),
+        );
+    }
+
+    /// Notify that a missing armed decoy was automatically restored by the daemon.
+    pub fn notify_decoy_restored(&self) {
+        self.send_toast("FYPOS: Decoy Restored", DECOY_RESTORED_TOAST_BODY);
+    }
+
+    /// Notify that auto-restore paused for a decoy deleted 3 times today.
+    pub fn notify_decoy_restore_paused(&self, decoy_name: &str) {
+        self.send_toast(
+            "FYPOS: Action Needed",
+            &format!(
+                "'{decoy_name}' was deleted 3 times today. Auto-restore paused — open FYPOS to keep it armed or disarm it."
+            ),
         );
     }
 
@@ -144,5 +161,13 @@ mod tests {
         assert!(
             xml.contains("evil&amp;co.exe touched &apos;passwords&apos; &amp; &quot;seed&quot;")
         );
+    }
+
+    #[test]
+    fn decoy_restored_toast_matches_exact_copy() {
+        let xml = build_toast_xml("FYPOS: Decoy Restored", DECOY_RESTORED_TOAST_BODY);
+        assert!(xml.contains(
+            "Restored a decoy you or a program deleted. To remove it for good, disarm it in FYPOS."
+        ));
     }
 }

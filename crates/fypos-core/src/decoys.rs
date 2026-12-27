@@ -387,6 +387,36 @@ impl PathContext {
             .map(String::as_str)
     }
 
+    /// Return all uppercase-keyed environment variables in this context.
+    pub fn env_vars(&self) -> &BTreeMap<String, String> {
+        &self.env_vars
+    }
+
+    /// Return only the path-related environment variables safe to send to an elevated helper.
+    pub fn relevant_path_env(&self) -> BTreeMap<String, String> {
+        const KEYS: &[&str] = &[
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "TEMP",
+            "TMP",
+            "PROGRAMDATA",
+            "SYSTEMROOT",
+            "PROGRAMFILES",
+            "PROGRAMFILES(X86)",
+            "USERNAME",
+            "HOMEDRIVE",
+            "HOMEPATH",
+        ];
+        let mut out = BTreeMap::new();
+        for key in KEYS {
+            if let Some(val) = self.env_vars.get(*key) {
+                out.insert((*key).to_string(), val.clone());
+            }
+        }
+        out
+    }
+
     /// Expand `%VAR%` Windows environment variables in a path string.
     ///
     /// Unknown `%VAR%` tokens are preserved verbatim.
@@ -809,7 +839,243 @@ pub enum DecoyCommand {
     ArmRecommended { decoy_ids: Vec<String> },
     Remove { decoy_id: String, force: bool },
     RemoveAll { decoy_ids: Vec<String> },
+    ResetRestoreAndPlant { decoy_id: String },
     VerifyAll,
+}
+
+/// Persistent auto-restore tracking state (survives daemon restarts; read by `fypos-ui`).
+pub const DECOY_RESTORE_STATE_PATH: &str = r"C:\ProgramData\FYPOS\decoy_restore_state.json";
+
+/// Stop auto-restoring and ask the user once a decoy reaches this many deletions in one day.
+pub const MAX_AUTO_RESTORES_PER_DAY: usize = 3;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecoyRestoreRecord {
+    /// Local calendar day (`YYYY-MM-DD`) these deletion counts apply to.
+    pub day: String,
+    /// Number of deletion events observed for this decoy today.
+    pub deletions_today: usize,
+    /// True once daily limit was reached and FYPOS paused restoring pending user choice.
+    pub paused_awaiting_user: bool,
+    /// Optional timestamp of the last successful auto-restore (UTC ISO-8601).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_restored_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecoyRestoreState {
+    #[serde(default)]
+    pub decoys: BTreeMap<String, DecoyRestoreRecord>,
+}
+
+impl DecoyRestoreState {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("failed to read restore state {}", path.display()))?;
+        serde_json::from_str(&raw)
+            .with_context(|| format!("failed to parse restore state {}", path.display()))
+    }
+
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).with_context(|| {
+                    format!("failed to create restore state dir {}", parent.display())
+                })?;
+            }
+        }
+        let raw =
+            serde_json::to_string_pretty(self).context("failed to serialize restore state")?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, &raw)
+            .with_context(|| format!("failed to write temp restore state {}", tmp.display()))?;
+        if fs::rename(&tmp, path).is_err() {
+            fs::write(path, &raw)
+                .with_context(|| format!("failed to write restore state {}", path.display()))?;
+            let _ = fs::remove_file(&tmp);
+        }
+        Ok(())
+    }
+
+    pub fn clear_decoy(&mut self, decoy_id: &str) -> bool {
+        self.decoys.remove(decoy_id).is_some()
+    }
+
+    pub fn paused_ids(&self) -> Vec<String> {
+        self.decoys
+            .iter()
+            .filter(|(_, r)| r.paused_awaiting_user)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+}
+
+/// Summary returned by [`restore_missing_decoys`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RestoreMissingSummary {
+    /// Decoy IDs that had one or more missing files restored this cycle.
+    pub restored: Vec<String>,
+    /// Total individual files recreated this cycle.
+    pub files_restored: usize,
+    /// Decoy IDs that reached the daily deletion limit this cycle and are now awaiting user choice.
+    pub newly_paused: Vec<String>,
+    /// Whether `manifest` was updated.
+    pub manifest_dirty: bool,
+    /// Whether `restore_state` was updated.
+    pub state_dirty: bool,
+}
+
+/// True when a decoy imitates an installed app (so missing app markers mean "app is gone").
+pub fn is_app_dependent_entry(entry: &DecoyEntry) -> bool {
+    !entry.markers.is_empty() || !entry.hosts.is_empty() || entry.id == "steam"
+}
+
+/// Restore missing files for decoys that are still armed in `manifest`.
+///
+/// Safety guarantees:
+/// - Never restores decoys removed from `manifest` (disarmed, Remove all, uninstall).
+/// - Never restores an app-dependent decoy when its imitated app is no longer installed.
+/// - Never overwrites an existing file or symlink (`create_new(true)`).
+/// - Groups multiple missing files of the same decoy into one deletion event per cycle.
+/// - Stops restoring after [`MAX_AUTO_RESTORES_PER_DAY`] deletions in a day and flags the decoy
+///   with `paused_awaiting_user = true` so the UI asks the user.
+pub fn restore_missing_decoys(
+    manifest: &mut DecoyManifest,
+    spec: &DecoySpec,
+    path_ctx: &PathContext,
+    restore_state: &mut DecoyRestoreState,
+    today_local: &str,
+) -> RestoreMissingSummary {
+    let mut summary = RestoreMissingSummary::default();
+    let manager = DecoyManager::new(spec.clone());
+
+    // Group currently missing manifest-tracked files by decoy_id.
+    let mut missing_by_decoy: BTreeMap<String, Vec<PlantedFile>> = BTreeMap::new();
+    for pf in manifest.files.values() {
+        let p = Path::new(&pf.path);
+        if fs::symlink_metadata(p).is_err() {
+            missing_by_decoy
+                .entry(pf.decoy_id.clone())
+                .or_default()
+                .push(pf.clone());
+        }
+    }
+
+    // Prune restore state for decoys no longer present in the manifest.
+    let armed_ids: std::collections::BTreeSet<String> = manifest
+        .files
+        .values()
+        .map(|pf| pf.decoy_id.clone())
+        .collect();
+    let stale_ids: Vec<String> = restore_state
+        .decoys
+        .keys()
+        .filter(|id| !armed_ids.contains(*id))
+        .cloned()
+        .collect();
+    for id in stale_ids {
+        restore_state.decoys.remove(&id);
+        summary.state_dirty = true;
+    }
+
+    for (decoy_id, missing_files) in missing_by_decoy {
+        let Some(entry) = spec.get(&decoy_id) else {
+            continue;
+        };
+        if is_app_dependent_entry(entry) {
+            let det = manager.detect_entry(entry, path_ctx);
+            if !det.is_app_installed {
+                continue;
+            }
+        }
+
+        let rec = restore_state.decoys.entry(decoy_id.clone()).or_default();
+        if rec.day != today_local {
+            rec.day = today_local.to_string();
+            rec.deletions_today = 0;
+            rec.paused_awaiting_user = false;
+            summary.state_dirty = true;
+        }
+        if rec.paused_awaiting_user {
+            continue;
+        }
+
+        rec.deletions_today += 1;
+        summary.state_dirty = true;
+
+        if rec.deletions_today >= MAX_AUTO_RESTORES_PER_DAY {
+            rec.paused_awaiting_user = true;
+            summary.newly_paused.push(decoy_id);
+            continue;
+        }
+
+        // Resolve text flags from the spec when available.
+        let det = manager.detect_entry(entry, path_ctx);
+        let mut restored_any = false;
+        for pf in missing_files {
+            let target = PathBuf::from(&pf.path);
+            if fs::symlink_metadata(&target).is_ok() {
+                // Never overwrite an existing file or symlink.
+                continue;
+            }
+            if let Some(parent) = target.parent() {
+                if !parent.as_os_str().is_empty() && fs::create_dir_all(parent).is_err() {
+                    continue;
+                }
+            }
+            let is_text = det
+                .resolved_files
+                .iter()
+                .find(|f| f.role == pf.role)
+                .map(|f| f.text)
+                .unwrap_or_else(|| {
+                    matches!(
+                        target
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|s| s.to_ascii_lowercase())
+                            .as_deref(),
+                        Some("txt" | "cfg" | "ini" | "json" | "xml" | "rdp" | "ovpn" | "pem")
+                    )
+                });
+            let content = generate_decoy_content(&pf.role, is_text, &target);
+            let Ok(mut file) = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)
+            else {
+                continue;
+            };
+            if std::io::Write::write_all(&mut file, &content).is_err() {
+                let _ = fs::remove_file(&target);
+                continue;
+            }
+            drop(file);
+            let digest = sha256_hex(&content);
+            manifest.insert(PlantedFile {
+                decoy_id: pf.decoy_id,
+                role: pf.role,
+                path: pf.path,
+                sha256: digest,
+                planted_at: now_utc_iso8601(),
+            });
+            summary.manifest_dirty = true;
+            summary.files_restored += 1;
+            restored_any = true;
+        }
+
+        if restored_any {
+            rec.last_restored_at = Some(now_utc_iso8601());
+            summary.restored.push(decoy_id);
+        }
+    }
+
+    summary
 }
 
 /// Command envelope queued under `C:\ProgramData\FYPOS\decoy_commands\`.

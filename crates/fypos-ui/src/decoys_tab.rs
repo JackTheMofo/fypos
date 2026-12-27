@@ -4,8 +4,8 @@
 use eframe::egui::{self, RichText, ScrollArea, Stroke};
 use fypos_core::{
     format_utc_iso_as_local, now_local_display, Config, DecoyCommand, DecoyCommandEnvelope,
-    DecoyManager, DecoyManifest, DecoySpec, DecoyStatusSnapshot, DetectedDecoy, PathContext,
-    DECOY_MANIFEST_PATH, DECOY_STATUS_PATH,
+    DecoyManager, DecoyManifest, DecoyRestoreState, DecoySpec, DecoyStatusSnapshot, DetectedDecoy,
+    PathContext, DECOY_MANIFEST_PATH, DECOY_RESTORE_STATE_PATH, DECOY_STATUS_PATH,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -75,6 +75,7 @@ pub struct DecoysTab {
     include_uninstalled_recommended: bool,
     last_verified_by_id: HashMap<String, String>,
     existing_untracked_paths: std::collections::HashSet<String>,
+    paused_restore_ids: Vec<String>,
     last_refresh_local: String,
     recommended_preview: Option<Vec<RecommendedPreviewItem>>,
     status_message: Option<String>,
@@ -101,6 +102,7 @@ impl DecoysTab {
             include_uninstalled_recommended: false,
             last_verified_by_id: HashMap::new(),
             existing_untracked_paths: std::collections::HashSet::new(),
+            paused_restore_ids: Vec::new(),
             last_refresh_local: "Never".to_string(),
             recommended_preview: None,
             status_message: None,
@@ -119,11 +121,21 @@ impl DecoysTab {
         self.search = query;
     }
 
+    pub fn paused_restore_ids(&self) -> &[String] {
+        &self.paused_restore_ids
+    }
+
     pub fn refresh(&mut self, config: &Config) {
         self.manifest = DecoyManifest::load(DECOY_MANIFEST_PATH).unwrap_or_default();
         // Verification is performed exclusively by fypos-daemon so fypos-ui NEVER opens or
         // hashes decoy files (avoiding self-freeze without any filename exemption).
         let status_snapshot = DecoyStatusSnapshot::load(DECOY_STATUS_PATH).unwrap_or_default();
+        let restore_state = DecoyRestoreState::load(DECOY_RESTORE_STATE_PATH).unwrap_or_default();
+        self.paused_restore_ids = restore_state
+            .paused_ids()
+            .into_iter()
+            .filter(|id| !self.manifest.files_for_decoy(id).is_empty())
+            .collect();
         self.existing_untracked_paths = status_snapshot
             .existing_untracked_paths
             .iter()
@@ -328,6 +340,56 @@ impl DecoysTab {
                 );
             });
             ui.add_space(8.0_f32);
+        }
+
+        // Ask the user on screen when a decoy was deleted 3 times today and auto-restore paused.
+        let mut restore_keep_id: Option<String> = None;
+        let mut restore_disarm_id: Option<String> = None;
+        for paused_id in &self.paused_restore_ids {
+            let name = display_name_for_decoy(paused_id);
+            card_frame().show(ui, |ui| {
+                crate::theme::row_centered_wrapped(ui, |ui| {
+                    badge(ui, "Action needed", WARN_FG, WARN_BG);
+                    ui.label(
+                        RichText::new(format!(
+                            "{name} was deleted 3 times today, so FYPOS stopped restoring it. Keep it armed or disarm it?"
+                        ))
+                        .color(TEXT_PRIMARY),
+                    );
+                });
+                ui.add_space(6.0_f32);
+                ui.horizontal_wrapped(|ui| {
+                    if primary_teal_button(ui, "Restore & keep armed").clicked() {
+                        restore_keep_id = Some(paused_id.clone());
+                    }
+                    if ui.button("Disarm").clicked() {
+                        restore_disarm_id = Some(paused_id.clone());
+                    }
+                });
+            });
+            ui.add_space(8.0_f32);
+        }
+        if let Some(id) = restore_keep_id {
+            let env = Self::make_command_envelope(
+                DecoyCommand::ResetRestoreAndPlant {
+                    decoy_id: id.clone(),
+                },
+                config,
+            );
+            match crate::elevated::run_decoy_command_elevated(&env) {
+                Ok(()) => {
+                    self.status_message = Some(format!(
+                        "Restored '{}' and resumed auto-restore.",
+                        display_name_for_decoy(&id)
+                    ));
+                }
+                Err(err) => {
+                    self.status_message = Some(format!("Restore failed for '{id}': {err:#}"));
+                }
+            }
+            self.refresh(config);
+        } else if let Some(id) = restore_disarm_id {
+            self.remove(&id, config, false);
         }
 
         // Top toolbar: Arm recommended, search, show uninstalled toggle.

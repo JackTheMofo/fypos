@@ -3,9 +3,10 @@
 
 use eframe::egui::{self, RichText, ScrollArea, Stroke};
 use fypos_core::{
-    diff_baselines, format_utc_iso_as_local, is_trusted_fypos_task, list_startup_backups,
-    merge_and_prune_baseline, remove_entry_from_snapshots, scan_system_startup_with_stats,
-    PathContext, StartupBackup, StartupBaseline, StartupDiff, StartupEntry, StartupSource,
+    diff_baselines, format_utc_iso_as_local, is_missing_admin_only_leftover, is_trusted_fypos_task,
+    list_startup_backups, merge_and_prune_baseline, remove_entry_from_snapshots,
+    scan_current_user_startup, scan_system_startup_with_stats, PathContext, StartupBackup,
+    StartupBaseline, StartupDiff, StartupEntry, StartupScanRequest, StartupSource,
     STARTUP_BACKUP_DIR, STARTUP_BASELINE_PATH, STARTUP_DIFF_PATH,
 };
 use std::collections::HashSet;
@@ -47,6 +48,8 @@ pub struct StartupTab {
     confirm_trust: Option<StartupEntry>,
     confirm_disable: Option<StartupEntry>,
     confirm_restore_backup: Option<String>,
+    partial_scan_note: Option<String>,
+    leftover_keys: HashSet<String>,
     path_ctx: PathContext,
 }
 
@@ -62,6 +65,8 @@ impl StartupTab {
             confirm_trust: None,
             confirm_disable: None,
             confirm_restore_backup: None,
+            partial_scan_note: None,
+            leftover_keys: HashSet::new(),
             path_ctx: PathContext::from_system(),
         };
         this.reload();
@@ -72,10 +77,29 @@ impl StartupTab {
         self.search.clear();
     }
 
+    fn refresh_leftover_cache(&mut self) {
+        self.leftover_keys.clear();
+        if let Some(base) = &self.baseline {
+            for e in &base.entries {
+                if is_missing_admin_only_leftover(e, &self.path_ctx) {
+                    self.leftover_keys.insert(entry_key_id(e));
+                }
+            }
+        }
+        if let Some(diff) = &self.diff {
+            for e in &diff.added {
+                if is_missing_admin_only_leftover(e, &self.path_ctx) {
+                    self.leftover_keys.insert(entry_key_id(e));
+                }
+            }
+        }
+    }
+
     pub fn reload(&mut self) {
         self.baseline = StartupBaseline::load(STARTUP_BASELINE_PATH).ok();
         self.diff = StartupDiff::load(STARTUP_DIFF_PATH).ok();
         self.backups = list_startup_backups(Path::new(STARTUP_BACKUP_DIR));
+        self.refresh_leftover_cache();
     }
 
     #[cfg(debug_assertions)]
@@ -94,79 +118,80 @@ impl StartupTab {
         self.baseline = Some(baseline);
         self.diff = Some(diff);
         self.backups.clear();
+        self.refresh_leftover_cache();
     }
 
     fn scan_now(&mut self) -> Option<AppNotice> {
-        let (current, unreadable_tasks) = scan_system_startup_with_stats(&self.path_ctx);
-        match &self.baseline {
-            None => {
-                // Run suspicious checks against EVERY entry in the first baseline too.
-                let mut diff = diff_baselines(&current, &current, &self.path_ctx);
-                diff.unreadable_tasks_count = unreadable_tasks;
-                let susp = diff.suspicious.len();
-                if let Err(err) = crate::elevated::save_startup_scan_elevated(&current, &diff) {
-                    return Some(classify_admin_error(
-                        "save startup scan",
-                        &format!("{err:#}"),
-                    ));
-                }
-                let res = if susp > 0 {
-                    Some(AppNotice::alert(
-                        format!(
-                            "Initial scan found {susp} suspicious startup entr{}.",
-                            if susp == 1 { "y" } else { "ies" }
-                        ),
-                        None,
-                        Some((NoticeAction::OpenStartupFlagged, "Review")),
-                    ))
-                } else {
-                    Some(AppNotice::success(format!(
-                        "Captured initial baseline ({} entries).",
-                        current.entries.len()
-                    )))
-                };
-                self.baseline = Some(current);
-                self.diff = Some(diff);
-                res
-            }
-            Some(base) => {
-                // Drop removed entries from the baseline so re-adding one later counts as new & untrusted.
-                let pruned_baseline = merge_and_prune_baseline(base, &current);
-                let mut diff = diff_baselines(base, &pruned_baseline, &self.path_ctx);
-                diff.unreadable_tasks_count = unreadable_tasks;
-                if let Err(err) =
-                    crate::elevated::save_startup_scan_elevated(&pruned_baseline, &diff)
-                {
-                    return Some(classify_admin_error(
-                        "save startup scan",
-                        &format!("{err:#}"),
-                    ));
-                }
-                let res = if !diff.suspicious.is_empty() {
-                    Some(AppNotice::alert(
-                        format!(
-                            "Scan found {} suspicious startup entr{}.",
-                            diff.suspicious.len(),
-                            if diff.suspicious.len() == 1 {
-                                "y"
-                            } else {
-                                "ies"
-                            }
-                        ),
-                        None,
-                        Some((NoticeAction::OpenStartupFlagged, "Review")),
-                    ))
-                } else {
-                    Some(AppNotice::success(format!(
-                        "Scan complete: {} added, {} modified, {} removed.",
+        // Capture current-user startup entries in the logged-in user's session so UAC elevation
+        // (even with a different admin account) keeps HKCU and %APPDATA% tied to this user.
+        let user_entries = scan_current_user_startup(&self.path_ctx);
+        let req = StartupScanRequest {
+            user_entries,
+            user_env: self.path_ctx.relevant_path_env(),
+            previous_baseline: self.baseline.clone(),
+        };
+        match crate::elevated::scan_startup_elevated(&req) {
+            Ok(()) => {
+                self.partial_scan_note = None;
+                self.reload();
+                if let Some(diff) = &self.diff {
+                    if !diff.suspicious.is_empty() {
+                        let susp = diff.suspicious.len();
+                        return Some(AppNotice::alert(
+                            format!(
+                                "Scan found {susp} suspicious startup entr{}.",
+                                if susp == 1 { "y" } else { "ies" }
+                            ),
+                            None,
+                            Some((NoticeAction::OpenStartupFlagged, "Review")),
+                        ));
+                    }
+                    let count = self.baseline.as_ref().map(|b| b.entries.len()).unwrap_or(0);
+                    return Some(AppNotice::success(format!(
+                        "Scan complete ({count} entries): {} added, {} modified, {} removed.",
                         diff.added.len(),
                         diff.modified.len(),
                         diff.removed.len()
-                    )))
-                };
-                self.baseline = Some(pruned_baseline);
-                self.diff = Some(diff);
-                res
+                    )));
+                }
+                Some(AppNotice::success("Elevated startup scan complete."))
+            }
+            Err(err) => {
+                let err_str = format!("{err:#}");
+                if err_str
+                    .to_ascii_lowercase()
+                    .contains("uac prompt was cancelled")
+                {
+                    // Fall back to a non-elevated partial scan in memory without overwriting the
+                    // last saved full baseline on disk.
+                    let (partial, unreadable_tasks) =
+                        scan_system_startup_with_stats(&self.path_ctx);
+                    let (display_base, mut diff) = match &self.baseline {
+                        Some(prev) => {
+                            let pruned = merge_and_prune_baseline(prev, &partial);
+                            let diff = diff_baselines(prev, &pruned, &self.path_ctx);
+                            (pruned, diff)
+                        }
+                        None => {
+                            let diff = diff_baselines(&partial, &partial, &self.path_ctx);
+                            (partial, diff)
+                        }
+                    };
+                    diff.unreadable_tasks_count = unreadable_tasks;
+                    self.baseline = Some(display_base);
+                    self.diff = Some(diff);
+                    self.refresh_leftover_cache();
+                    self.partial_scan_note = Some(
+                        "Administrator permission wasn't given — showing partial results. Scheduled tasks weren't checked."
+                            .to_string(),
+                    );
+                    return Some(AppNotice::alert(
+                        "Administrator permission wasn't given — showing partial results. Scheduled tasks weren't checked.",
+                        Some(err_str),
+                        None,
+                    ));
+                }
+                Some(classify_admin_error("scan startup entries", &err_str))
             }
         }
     }
@@ -300,11 +325,39 @@ impl StartupTab {
                 row.entry = new_e.clone();
             }
             for s in &diff.suspicious {
+                let key_id = entry_key_id(&s.entry);
+                let reasons: Vec<String> = if self.leftover_keys.contains(&key_id) {
+                    s.reasons
+                        .iter()
+                        .filter(|r| !r.contains("signature could not be verified"))
+                        .cloned()
+                        .collect()
+                } else {
+                    s.reasons.clone()
+                };
+                if reasons.is_empty() && self.leftover_keys.contains(&key_id) {
+                    let row = by_key
+                        .entry(s.entry.key())
+                        .or_insert_with(|| DisplayStartupRow {
+                            bucket: RowBucket::Baseline,
+                            key_id: key_id.clone(),
+                            friendly_name: friendly_startup_name(
+                                &s.entry.name,
+                                s.entry.executable_path.as_deref(),
+                            ),
+                            entry: s.entry.clone(),
+                            reasons: Vec::new(),
+                        });
+                    row.bucket = RowBucket::Baseline;
+                    row.entry = s.entry.clone();
+                    row.reasons.clear();
+                    continue;
+                }
                 let row = by_key
                     .entry(s.entry.key())
                     .or_insert_with(|| DisplayStartupRow {
                         bucket: RowBucket::Suspicious,
-                        key_id: entry_key_id(&s.entry),
+                        key_id,
                         friendly_name: friendly_startup_name(
                             &s.entry.name,
                             s.entry.executable_path.as_deref(),
@@ -314,7 +367,7 @@ impl StartupTab {
                     });
                 row.bucket = RowBucket::Suspicious;
                 row.entry = s.entry.clone();
-                row.reasons = s.reasons.clone();
+                row.reasons = reasons;
             }
         }
 
@@ -369,7 +422,10 @@ impl StartupTab {
             RichText::new(format!("Baseline: {base_ts}   |   Last scan: {scan_ts}"))
                 .color(TEXT_MUTED),
         );
-        if let Some(unreadable) = self
+        if let Some(partial_note) = &self.partial_scan_note {
+            ui.add_space(2.0_f32);
+            ui.label(RichText::new(partial_note).color(WARN_FG));
+        } else if let Some(unreadable) = self
             .diff
             .as_ref()
             .map(|d| d.unreadable_tasks_count)
@@ -553,6 +609,17 @@ impl StartupTab {
                                                 Some(true) => badge(ui, "signed", OK_FG, OK_BG),
                                                 Some(false) => {
                                                     badge(ui, "unsigned", WARN_FG, WARN_BG)
+                                                }
+                                                None if self
+                                                    .leftover_keys
+                                                    .contains(&row.key_id) =>
+                                                {
+                                                    badge(
+                                                        ui,
+                                                        "Leftover: program not found",
+                                                        NEUTRAL_FG,
+                                                        NEUTRAL_BG,
+                                                    )
                                                 }
                                                 None => {}
                                             }
@@ -1213,5 +1280,44 @@ mod tests {
         let rows = tab.build_display_rows();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].entry.name, "SecurityHealth");
+    }
+
+    #[test]
+    fn stale_suspicious_leftover_is_demoted_to_neutral_baseline() {
+        let mut tab = StartupTab::new();
+        let leftover = StartupEntry {
+            source: StartupSource::RegistryHklmRun,
+            name: "OldVendor".to_string(),
+            command: r#""C:\Program Files\OldVendor\old.exe""#.to_string(),
+            executable_path: Some(r"C:\Program Files\OldVendor\old.exe".to_string()),
+            sha256: None,
+            signature_valid: None,
+            signer: None,
+            target_path: None,
+            arguments: None,
+            trusted: false,
+        };
+        tab.leftover_keys.insert(entry_key_id(&leftover));
+        tab.baseline = Some(StartupBaseline {
+            captured_at: "2026-12-27T08:00:00Z".to_string(),
+            entries: vec![leftover.clone()],
+        });
+        tab.diff = Some(StartupDiff {
+            scanned_at: "2026-12-27T09:00:00Z".to_string(),
+            baseline_captured_at: "2026-12-27T08:00:00Z".to_string(),
+            added: vec![],
+            removed: vec![],
+            modified: vec![],
+            suspicious: vec![fypos_core::SuspiciousEntry {
+                entry: leftover,
+                reasons: vec!["Authenticode signature could not be verified".to_string()],
+            }],
+            unreadable_tasks_count: 0,
+        });
+
+        let rows = tab.build_display_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].bucket, RowBucket::Baseline);
+        assert!(rows[0].reasons.is_empty());
     }
 }

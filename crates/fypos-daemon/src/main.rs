@@ -19,14 +19,16 @@ use fypos_core::config::{
     DECOY_STATUS_PATH, EVENTS_LOG_PATH, QUARANTINE_DIR,
 };
 use fypos_core::{
-    can_always_allow_event, is_valid_sha256_hex, looks_like_absolute_windows_path,
-    normalize_exe_path, now_utc_iso8601, quarantine_meta_path, remove_entry_from_snapshots,
-    restore_startup_backup, save_startup_backup, sha256_file, sha256_hex, AllowedProgram,
-    AllowedProgramFileStatus, AlwaysAllowRequest, Config, DaemonStatus, DecoyCommand,
-    DecoyCommandEnvelope, DecoyCommandResult, DecoyEntryStatus, DecoyManager, DecoyManifest,
-    DecoySpec, DecoyStatusSnapshot, EventAction, EventRecord, LogStore, PathContext,
-    PlantFileOutcome, QuarantineMetadata, RemoveOutcome, SelfCheckStatus, StartupBackup,
-    StartupBaseline, StartupDiff, StartupEntry, StartupScanBundle, VerifyOutcome, WhitelistSpec,
+    can_always_allow_event, diff_baselines, is_valid_sha256_hex, looks_like_absolute_windows_path,
+    merge_and_prune_baseline, merge_startup_scans, normalize_exe_path, now_local_date,
+    now_utc_iso8601, quarantine_meta_path, remove_entry_from_snapshots, restore_missing_decoys,
+    restore_startup_backup, save_startup_backup, scan_machine_startup_with_stats, sha256_file,
+    sha256_hex, AllowedProgram, AllowedProgramFileStatus, AlwaysAllowRequest, Config, DaemonStatus,
+    DecoyCommand, DecoyCommandEnvelope, DecoyCommandResult, DecoyEntryStatus, DecoyManager,
+    DecoyManifest, DecoyRestoreState, DecoySpec, DecoyStatusSnapshot, EventAction, EventRecord,
+    LogStore, PathContext, PlantFileOutcome, QuarantineMetadata, RemoveOutcome, SelfCheckStatus,
+    StartupBackup, StartupBaseline, StartupDiff, StartupEntry, StartupScanBundle,
+    StartupScanRequest, VerifyOutcome, WhitelistSpec, DECOY_RESTORE_STATE_PATH,
     SELF_CHECK_STATUS_PATH, STARTUP_BACKUP_DIR, STARTUP_BASELINE_PATH, STARTUP_DIFF_PATH,
 };
 use std::ffi::OsString;
@@ -251,6 +253,13 @@ fn execute_decoy_command(
             DecoyCommand::Remove { decoy_id, force } => {
                 let report = manager.remove_decoy(decoy_id, &mut manifest, *force)?;
                 manifest.save(manifest_path)?;
+                if manifest.files_for_decoy(decoy_id).is_empty() {
+                    if let Ok(mut rs) = DecoyRestoreState::load(DECOY_RESTORE_STATE_PATH) {
+                        if rs.clear_decoy(decoy_id) {
+                            let _ = rs.save(DECOY_RESTORE_STATE_PATH);
+                        }
+                    }
+                }
                 let removed = report
                     .outcomes
                     .iter()
@@ -266,6 +275,8 @@ fn execute_decoy_command(
             DecoyCommand::RemoveAll { decoy_ids } => {
                 let mut removed = 0usize;
                 let mut skipped = 0usize;
+                let mut rs = DecoyRestoreState::load(DECOY_RESTORE_STATE_PATH).unwrap_or_default();
+                let mut rs_dirty = false;
                 for id in decoy_ids {
                     if let Ok(report) = manager.remove_decoy(id, &mut manifest, false) {
                         for o in report.outcomes {
@@ -276,9 +287,35 @@ fn execute_decoy_command(
                             }
                         }
                     }
+                    if manifest.files_for_decoy(id).is_empty() && rs.clear_decoy(id) {
+                        rs_dirty = true;
+                    }
                 }
                 manifest.save(manifest_path)?;
+                if rs_dirty {
+                    let _ = rs.save(DECOY_RESTORE_STATE_PATH);
+                }
                 format!("Removed {removed} decoy file(s); skipped {skipped} modified file(s).")
+            }
+            DecoyCommand::ResetRestoreAndPlant { decoy_id } => {
+                if let Ok(mut rs) = DecoyRestoreState::load(DECOY_RESTORE_STATE_PATH) {
+                    if rs.clear_decoy(decoy_id) {
+                        let _ = rs.save(DECOY_RESTORE_STATE_PATH);
+                    }
+                }
+                let report = manager.plant_decoy(decoy_id, path_ctx, &mut manifest)?;
+                manifest.save(manifest_path)?;
+                let planted = report
+                    .outcomes
+                    .iter()
+                    .filter(|o| matches!(o, PlantFileOutcome::Planted { .. }))
+                    .count();
+                let skipped = report
+                    .outcomes
+                    .iter()
+                    .filter(|o| matches!(o, PlantFileOutcome::SkippedExisting { .. }))
+                    .count();
+                format!("Restored and kept '{decoy_id}' armed: created {planted} file(s), skipped {skipped} existing file(s).")
             }
             DecoyCommand::VerifyAll => {
                 let snap =
@@ -1017,6 +1054,49 @@ fn dispatch_cli(args: &[String]) -> Result<()> {
         return Ok(());
     }
 
+    if args.first().map(String::as_str) == Some("--scan-startup-and-save") {
+        ensure_admin("--scan-startup-and-save")?;
+        let src_path = PathBuf::from(
+            args.get(1)
+                .context("--scan-startup-and-save requires <json_path> <expected_sha256>")?,
+        );
+        let expected_sha = args
+            .get(2)
+            .context("--scan-startup-and-save requires <json_path> <expected_sha256>")?;
+        let req: StartupScanRequest =
+            read_verified_temp_json(&src_path, expected_sha, "StartupScanRequest")?;
+        // Keep current-user entries and user path vars tied to the logged-in user, while
+        // scanning machine-wide Registry keys, ProgramData Startup, and System32\Tasks elevated.
+        let mut scan_ctx = PathContext::from_system();
+        for (k, v) in &req.user_env {
+            scan_ctx.set_var(k, v);
+        }
+        let (machine_entries, unreadable_tasks) = scan_machine_startup_with_stats(&scan_ctx);
+        let current = merge_startup_scans(req.user_entries, machine_entries);
+        let (baseline, mut diff) = match req.previous_baseline {
+            Some(prev) => {
+                let pruned = merge_and_prune_baseline(&prev, &current);
+                let diff = diff_baselines(&prev, &pruned, &scan_ctx);
+                (pruned, diff)
+            }
+            None => {
+                let diff = diff_baselines(&current, &current, &scan_ctx);
+                (current, diff)
+            }
+        };
+        diff.unreadable_tasks_count = unreadable_tasks;
+        Config::ensure_data_dirs()?;
+        baseline.save(STARTUP_BASELINE_PATH)?;
+        diff.save(STARTUP_DIFF_PATH)?;
+        lock_down_data_dir(DATA_DIR)?;
+        eprintln!(
+            "Elevated startup scan saved ({} entries, {} unreadable task item(s)).",
+            baseline.entries.len(),
+            unreadable_tasks
+        );
+        return Ok(());
+    }
+
     if args.first().map(String::as_str) == Some("--save-startup-diff") {
         ensure_admin("--save-startup-diff")?;
         let src_path = PathBuf::from(
@@ -1734,7 +1814,92 @@ fn run_event_loop(
         }
     };
 
-    // Process any commands queued before daemon start and publish initial decoy verification status.
+    let check_and_restore = |manifest_path: &Path| -> bool {
+        let Ok(mut manifest) = DecoyManifest::load(manifest_path) else {
+            return false;
+        };
+        if manifest.files.is_empty() {
+            if let Ok(mut rs) = DecoyRestoreState::load(DECOY_RESTORE_STATE_PATH) {
+                if !rs.decoys.is_empty() {
+                    rs.decoys.clear();
+                    let _ = rs.save(DECOY_RESTORE_STATE_PATH);
+                }
+            }
+            return false;
+        }
+        let Ok(spec_path) = resolve_spec_path("decoys.toml") else {
+            return false;
+        };
+        let Ok(base_spec) = DecoySpec::load(&spec_path) else {
+            return false;
+        };
+        let cfg = Config::load(CONFIG_PATH).unwrap_or_default();
+        let eff_spec = spec_with_custom_overrides(&base_spec, &cfg.custom_decoy_paths);
+        let mut restore_state =
+            DecoyRestoreState::load(DECOY_RESTORE_STATE_PATH).unwrap_or_default();
+        let today = now_local_date();
+        let summary = restore_missing_decoys(
+            &mut manifest,
+            &eff_spec,
+            &path_ctx,
+            &mut restore_state,
+            &today,
+        );
+        if summary.manifest_dirty {
+            if let Err(err) = manifest.save(manifest_path) {
+                tracing::warn!(%err, "failed to save manifest after decoy auto-restore");
+            }
+        }
+        if summary.state_dirty {
+            if let Err(err) = restore_state.save(DECOY_RESTORE_STATE_PATH) {
+                tracing::warn!(%err, "failed to save decoy_restore_state.json");
+            }
+        }
+        if summary.restored.is_empty() && summary.newly_paused.is_empty() {
+            return false;
+        }
+        let log_store = LogStore::new(EVENTS_LOG_PATH);
+        let notifier = notify::Notifier::new(cfg.notifications_enabled);
+        for decoy_id in &summary.restored {
+            let _ = log_store.append(&EventRecord {
+                timestamp: now_utc_iso8601(),
+                file_path: String::new(),
+                sha256: None,
+                parent_process: Some(
+                    "Restored a decoy you or a program deleted. To remove it for good, disarm it in FYPOS.".to_string(),
+                ),
+                command_line: None,
+                decoy_touched: decoy_id.clone(),
+                action: EventAction::DecoyRestored,
+                pid: 0,
+                process_start_time: None,
+                process_name: "FYPOS".to_string(),
+            });
+            notifier.notify_decoy_restored();
+        }
+        for decoy_id in &summary.newly_paused {
+            let _ = log_store.append(&EventRecord {
+                timestamp: now_utc_iso8601(),
+                file_path: String::new(),
+                sha256: None,
+                parent_process: Some(
+                    "Deleted 3 times today; auto-restore paused until you choose in FYPOS."
+                        .to_string(),
+                ),
+                command_line: None,
+                decoy_touched: decoy_id.clone(),
+                action: EventAction::DecoyRestorePaused,
+                pid: 0,
+                process_start_time: None,
+                process_name: "FYPOS".to_string(),
+            });
+            notifier.notify_decoy_restore_paused(decoy_id);
+        }
+        true
+    };
+
+    // Process any commands queued before daemon start, restore missing armed decoys, and
+    // publish initial decoy verification status.
     process_pending_decoy_commands(
         Path::new(DECOY_COMMANDS_DIR),
         &runtime.manifest_path,
@@ -1742,6 +1907,7 @@ fn run_event_loop(
         &path_ctx,
     );
     runtime.reload_if_changed();
+    check_and_restore(&runtime.manifest_path);
     refresh_decoy_status(&runtime.manifest_path);
 
     let mut monitor: Option<etw::EtwMonitor> = None;
@@ -1800,7 +1966,16 @@ fn run_event_loop(
                 );
                 runtime.reload_if_changed();
                 let manifest_changed = runtime.manifest_stamp != prev_manifest_stamp;
-                if manifest_changed || ran_cmd || last_verify.elapsed() >= DECOY_VERIFY_INTERVAL {
+                if last_verify.elapsed() >= DECOY_VERIFY_INTERVAL {
+                    let restored_or_paused = check_and_restore(&runtime.manifest_path);
+                    refresh_decoy_status(&runtime.manifest_path);
+                    runtime.refresh_allowed_program_statuses();
+                    if restored_or_paused {
+                        runtime.reload_if_changed();
+                    }
+                    prev_manifest_stamp = runtime.manifest_stamp.clone();
+                    last_verify = Instant::now();
+                } else if manifest_changed || ran_cmd {
                     refresh_decoy_status(&runtime.manifest_path);
                     runtime.refresh_allowed_program_statuses();
                     prev_manifest_stamp = runtime.manifest_stamp.clone();

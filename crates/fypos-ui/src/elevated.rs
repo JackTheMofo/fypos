@@ -6,7 +6,7 @@ use fypos_core::{
     check_windows_cmdline_len, is_symlink_or_reparse, run_elevated, sha256_hex,
     validate_elevated_install_path, validate_error_file_path, AlwaysAllowRequest, Config,
     DecoyCommandEnvelope, DecoyManifest, EventRecord, StartupBaseline, StartupDiff, StartupEntry,
-    StartupScanBundle,
+    StartupScanBundle, StartupScanRequest,
 };
 use serde::Serialize;
 use std::fs::{self, OpenOptions};
@@ -180,6 +180,12 @@ pub fn save_startup_scan_elevated(baseline: &StartupBaseline, diff: &StartupDiff
         diff: diff.clone(),
     };
     invoke_verified_temp_helper("--save-startup-scan", "startup-scan", &bundle)
+}
+
+/// Run the machine-wide startup & scheduled-task scan elevated and save both baseline and diff
+/// in ONE UAC prompt, keeping current-user entries tied to the logged-in user.
+pub fn scan_startup_elevated(req: &StartupScanRequest) -> Result<()> {
+    invoke_verified_temp_helper("--scan-startup-and-save", "startup-scan-req", req)
 }
 
 /// Current FYPOS autostart installation state (checked read-only, no UAC needed).

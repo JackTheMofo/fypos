@@ -128,8 +128,10 @@ struct FyposApp {
     last_status_poll: Option<Instant>,
     events_stamp: FileStamp,
     decoy_status_stamp: FileStamp,
+    restore_state_stamp: FileStamp,
     self_check_stamp: FileStamp,
     startup_baseline_stamp: FileStamp,
+    alerted_paused_restore_ids: Vec<String>,
     daemon_start_banner: DaemonStartBanner,
     daemon_start_rx: Option<Receiver<Result<String, String>>>,
     app_notice: Option<AppNotice>,
@@ -339,8 +341,10 @@ impl FyposApp {
             last_status_poll: None,
             events_stamp: FileStamp::of(EVENTS_LOG_PATH),
             decoy_status_stamp: FileStamp::of(fypos_core::DECOY_STATUS_PATH),
+            restore_state_stamp: FileStamp::of(fypos_core::DECOY_RESTORE_STATE_PATH),
             self_check_stamp: FileStamp::of(fypos_core::SELF_CHECK_STATUS_PATH),
             startup_baseline_stamp: FileStamp::of(STARTUP_BASELINE_PATH),
+            alerted_paused_restore_ids: Vec::new(),
             daemon_start_banner: DaemonStartBanner::Idle,
             daemon_start_rx: None,
             app_notice: initial_notice,
@@ -386,10 +390,39 @@ impl FyposApp {
             changed = true;
         }
         let new_decoy_status_stamp = FileStamp::of(fypos_core::DECOY_STATUS_PATH);
-        if new_decoy_status_stamp != self.decoy_status_stamp {
+        let new_restore_state_stamp = FileStamp::of(fypos_core::DECOY_RESTORE_STATE_PATH);
+        if new_decoy_status_stamp != self.decoy_status_stamp
+            || new_restore_state_stamp != self.restore_state_stamp
+        {
             self.decoy_status_stamp = new_decoy_status_stamp;
+            self.restore_state_stamp = new_restore_state_stamp;
             self.decoys_tab.refresh(&self.config);
             changed = true;
+        }
+        let paused_ids = self.decoys_tab.paused_restore_ids().to_vec();
+        if !paused_ids.is_empty() && paused_ids != self.alerted_paused_restore_ids {
+            if self.app_notice.is_none() {
+                let first_name = crate::theme::display_name_for_decoy(&paused_ids[0]);
+                let msg = if paused_ids.len() == 1 {
+                    format!(
+                        "{first_name} was deleted 3 times today. Auto-restore is paused — choose to keep it armed or disarm it."
+                    )
+                } else {
+                    format!(
+                        "{} decoys were deleted 3 times today. Auto-restore is paused — review them in Decoys.",
+                        paused_ids.len()
+                    )
+                };
+                self.app_notice = Some(AppNotice::alert(
+                    msg,
+                    None,
+                    Some((NoticeAction::OpenDecoys, "Review")),
+                ));
+                self.alerted_paused_restore_ids = paused_ids;
+                changed = true;
+            }
+        } else if paused_ids.is_empty() && !self.alerted_paused_restore_ids.is_empty() {
+            self.alerted_paused_restore_ids.clear();
         }
 
         let new_self_check_stamp = FileStamp::of(fypos_core::SELF_CHECK_STATUS_PATH);
@@ -802,9 +835,16 @@ impl eframe::App for FyposApp {
                 // Single shared notification near the top of the current screen.
                 if let Some(notice) = self.app_notice.as_mut() {
                     let res = render_app_notice(ui, notice);
-                    if let Some(NoticeAction::OpenStartupFlagged) = res.action {
-                        self.startup_tab.focus_flagged();
-                        self.active_screen = Screen::Startup;
+                    if let Some(action) = res.action {
+                        match action {
+                            NoticeAction::OpenStartupFlagged => {
+                                self.startup_tab.focus_flagged();
+                                self.active_screen = Screen::Startup;
+                            }
+                            NoticeAction::OpenDecoys => {
+                                self.active_screen = Screen::Decoys;
+                            }
+                        }
                     }
                     if res.dismiss {
                         self.app_notice = None;

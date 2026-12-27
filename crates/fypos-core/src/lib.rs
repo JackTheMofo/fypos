@@ -19,26 +19,32 @@ pub use config::{
     EVENTS_LOG_PATH, MAX_WINDOWS_CMDLINE_CHARS, QUARANTINE_DIR, SELF_CHECK_STATUS_PATH,
 };
 pub use decoys::{
-    lookup_steam_path, DecoyCommand, DecoyCommandEnvelope, DecoyCommandResult, DecoyEntry,
-    DecoyEntryStatus, DecoyFile, DecoyManager, DecoyManifest, DecoyRegistryEntry, DecoySpec,
-    DecoyStatusSnapshot, DetectedDecoy, PathContext, PlantFileOutcome, PlantReport, PlantedFile,
-    RemoveOutcome, RemoveReport, VerifyOutcome, VerifyReport, WhitelistSpec,
+    is_app_dependent_entry, lookup_steam_path, restore_missing_decoys, DecoyCommand,
+    DecoyCommandEnvelope, DecoyCommandResult, DecoyEntry, DecoyEntryStatus, DecoyFile,
+    DecoyManager, DecoyManifest, DecoyRegistryEntry, DecoyRestoreRecord, DecoyRestoreState,
+    DecoySpec, DecoyStatusSnapshot, DetectedDecoy, PathContext, PlantFileOutcome, PlantReport,
+    PlantedFile, RemoveOutcome, RemoveReport, RestoreMissingSummary, VerifyOutcome, VerifyReport,
+    WhitelistSpec, DECOY_RESTORE_STATE_PATH, MAX_AUTO_RESTORES_PER_DAY,
 };
 pub use log_store::{
     can_always_allow_event, collapse_duplicate_events, count_live_held_processes,
     event_display_program_label, event_incident_key, format_unix_local, format_utc_iso_as_local,
     get_process_start_time, is_process_alive_matching, is_unidentified_event, is_valid_sha256_hex,
-    local_utc_offset_secs, looks_like_absolute_windows_path, now_local_display, now_utc_iso8601,
-    parse_utc_iso8601, quarantine_meta_path, sha256_file, sha256_hex,
+    local_utc_offset_secs, looks_like_absolute_windows_path, now_local_date, now_local_display,
+    now_utc_iso8601, parse_utc_iso8601, quarantine_meta_path, sha256_file, sha256_hex,
     unresolved_frozen_event_indices, unresolved_frozen_incidents, AlwaysAllowRequest, DisplayEvent,
     EventAction, EventRecord, LogStore, QuarantineMetadata,
 };
 pub use signature::{verify_authenticode, SignatureInfo, SignatureKind};
 pub use startup::{
-    assess_suspicious_entry, decode_task_xml_bytes, diff_baselines, extract_executable_path,
-    is_builtin_windows_task, is_trusted_fypos_task, list_startup_backups, merge_and_prune_baseline,
-    parse_lnk_shortcut, remove_entry_from_snapshots, resolve_lnk_shortcut, restore_startup_backup,
-    save_startup_backup, scan_system_startup, scan_system_startup_with_stats, LnkTarget,
-    StartupBackup, StartupBaseline, StartupDiff, StartupEntry, StartupMode, StartupScanBundle,
-    StartupSource, SuspiciousEntry, STARTUP_BACKUP_DIR, STARTUP_BASELINE_PATH, STARTUP_DIFF_PATH,
+    assess_suspicious_entry, assess_suspicious_entry_with_acl, decode_task_xml_bytes,
+    diff_baselines, extract_executable_path, is_admin_only_missing_path,
+    is_admin_only_missing_path_with_acl, is_builtin_windows_task, is_missing_admin_only_leftover,
+    is_trusted_fypos_task, list_startup_backups, merge_and_prune_baseline, merge_startup_scans,
+    normalize_startup_exe_path, parse_lnk_shortcut, remove_entry_from_snapshots,
+    resolve_lnk_shortcut, restore_startup_backup, save_startup_backup, scan_current_user_startup,
+    scan_machine_startup_with_stats, scan_system_startup, scan_system_startup_with_stats,
+    LnkTarget, StartupBackup, StartupBaseline, StartupDiff, StartupEntry, StartupMode,
+    StartupScanBundle, StartupScanRequest, StartupSource, SuspiciousEntry, STARTUP_BACKUP_DIR,
+    STARTUP_BASELINE_PATH, STARTUP_DIFF_PATH,
 };

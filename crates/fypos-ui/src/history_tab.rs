@@ -262,7 +262,13 @@ impl HistoryTab {
                         let repeat_count = display.repeat_count;
                         let proc_label = event_display_program_label(ev);
                         let decoy_label = display_name_for_decoy(&ev.decoy_touched);
-                        let plain_line = format!("{proc_label} opened {decoy_label}");
+                        let plain_line = match ev.action {
+                            EventAction::DecoyRestored => format!("Restored {decoy_label}"),
+                            EventAction::DecoyRestorePaused => {
+                                format!("{decoy_label} deleted 3 times today")
+                            }
+                            _ => format!("{proc_label} opened {decoy_label}"),
+                        };
                         let path_lower = ev.file_path.to_ascii_lowercase();
                         let unsigned = self.signature_cache.get(&ev.file_path) == Some(&false);
                         let already_allowed = config
@@ -304,6 +310,12 @@ impl HistoryTab {
                                     badge(ui, "whitelisted", OK_FG, OK_BG)
                                 }
                                 EventAction::Logged => badge(ui, "logged", NEUTRAL_FG, NEUTRAL_BG),
+                                EventAction::DecoyRestored => {
+                                    badge(ui, "restored", OK_FG, OK_BG)
+                                }
+                                EventAction::DecoyRestorePaused => {
+                                    badge(ui, "restore paused", WARN_FG, WARN_BG)
+                                }
                             }
                             if already_allowed && ev.action != EventAction::Trusted {
                                 badge(ui, "always allowed", OK_FG, OK_BG);
@@ -321,6 +333,22 @@ impl HistoryTab {
                                 badge(ui, "Temp", WARN_FG, WARN_BG);
                             }
                         });
+                        if matches!(
+                            ev.action,
+                            EventAction::DecoyRestored | EventAction::DecoyRestorePaused
+                        ) {
+                            if let Some(note) = &ev.parent_process {
+                                ui.label(
+                                    RichText::new(note).color(
+                                        if ev.action == EventAction::DecoyRestorePaused {
+                                            WARN_FG
+                                        } else {
+                                            TEXT_MUTED
+                                        },
+                                    ),
+                                );
+                            }
+                        }
                         if hash_changed_note {
                             ui.label(
                                 RichText::new(

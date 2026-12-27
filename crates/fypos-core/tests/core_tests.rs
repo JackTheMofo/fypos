@@ -1,18 +1,20 @@
 use fypos_core::{
-    assess_suspicious_entry, build_icacls_reset_args, build_icacls_root_acl_args,
-    build_takeown_args, can_always_allow_event, check_windows_cmdline_len,
-    classify_protection_state, collapse_duplicate_events, decode_task_xml_bytes, diff_baselines,
-    event_display_program_label, extract_executable_path, format_unix_local,
-    icacls_grants_standard_user_write, is_builtin_windows_task, is_trusted_fypos_task,
-    is_unidentified_event, join_windows_args, list_startup_backups, merge_and_prune_baseline,
-    now_utc_iso8601, parse_lnk_shortcut, parse_utc_iso8601, quarantine_meta_path,
-    quote_windows_arg, remove_entry_from_snapshots, restore_startup_backup, save_startup_backup,
-    sha256_hex, unresolved_frozen_event_indices, unresolved_frozen_incidents,
-    validate_elevated_install_path, validate_error_file_path, verify_authenticode, Config,
-    DaemonStatus, DecoyCommand, DecoyCommandEnvelope, DecoyEntryStatus, DecoyManager,
-    DecoyManifest, DecoySpec, DecoyStatusSnapshot, EventAction, EventRecord, LogStore, PathContext,
-    PlantFileOutcome, ProtectionState, QuarantineMetadata, RemoveOutcome, StartupBaseline,
-    StartupDiff, StartupEntry, StartupSource, VerifyOutcome, WhitelistSpec,
+    assess_suspicious_entry, assess_suspicious_entry_with_acl, build_icacls_reset_args,
+    build_icacls_root_acl_args, build_takeown_args, can_always_allow_event,
+    check_windows_cmdline_len, classify_protection_state, collapse_duplicate_events,
+    decode_task_xml_bytes, diff_baselines, event_display_program_label, extract_executable_path,
+    format_unix_local, icacls_grants_standard_user_write, is_admin_only_missing_path_with_acl,
+    is_builtin_windows_task, is_trusted_fypos_task, is_unidentified_event, join_windows_args,
+    list_startup_backups, merge_and_prune_baseline, merge_startup_scans,
+    normalize_startup_exe_path, now_utc_iso8601, parse_lnk_shortcut, parse_utc_iso8601,
+    quarantine_meta_path, quote_windows_arg, remove_entry_from_snapshots, restore_missing_decoys,
+    restore_startup_backup, save_startup_backup, scan_machine_startup_with_stats, sha256_hex,
+    unresolved_frozen_event_indices, unresolved_frozen_incidents, validate_elevated_install_path,
+    validate_error_file_path, verify_authenticode, Config, DaemonStatus, DecoyCommand,
+    DecoyCommandEnvelope, DecoyEntry, DecoyEntryStatus, DecoyFile, DecoyManager, DecoyManifest,
+    DecoyRestoreState, DecoySpec, DecoyStatusSnapshot, EventAction, EventRecord, LogStore,
+    PathContext, PlantFileOutcome, ProtectionState, QuarantineMetadata, RemoveOutcome,
+    StartupBaseline, StartupDiff, StartupEntry, StartupSource, VerifyOutcome, WhitelistSpec,
     MAX_WINDOWS_CMDLINE_CHARS,
 };
 use std::fs;
@@ -1227,4 +1229,356 @@ fn decoy_status_snapshot_and_command_round_trip() {
     let json = serde_json::to_vec(&env).unwrap();
     let back: DecoyCommandEnvelope = serde_json::from_slice(&json).unwrap();
     assert_eq!(back, env);
+}
+
+#[test]
+fn scheduled_task_test_entry_is_found_and_preserves_user_entries_on_merge() {
+    let temp = TempDir::new().unwrap();
+    let tasks_root = temp.path().join("System32").join("Tasks");
+    let builtin_dir = tasks_root.join("Microsoft").join("Windows").join("Defrag");
+    fs::create_dir_all(&builtin_dir).unwrap();
+
+    // UTF-16LE BOM test task (matches how Windows Task Scheduler stores XML).
+    let xml_test = "<Task><Settings><Enabled>true</Enabled></Settings><Actions><Exec><Command>C:\\Tools\\fypostest.exe</Command><Arguments>--check</Arguments></Exec></Actions></Task>";
+    let mut utf16 = vec![0xFFu8, 0xFE];
+    for u in xml_test.encode_utf16() {
+        utf16.extend_from_slice(&u.to_le_bytes());
+    }
+    fs::write(tasks_root.join("FYPOSTestTask"), utf16).unwrap();
+
+    // Built-in Microsoft task (must be filtered out).
+    fs::write(
+        builtin_dir.join("ScheduledDefrag"),
+        "<Task><Actions><Exec><Command>defrag.exe</Command></Exec></Actions></Task>",
+    )
+    .unwrap();
+
+    // Disabled task (must be skipped).
+    fs::write(
+        tasks_root.join("DisabledTask"),
+        "<Task><Settings><Enabled>false</Enabled></Settings><Actions><Exec><Command>C:\\Tools\\off.exe</Command></Exec></Actions></Task>",
+    )
+    .unwrap();
+
+    // Build context pointing SystemRoot at our temp dir, and verify secret env vars aren't forwarded.
+    let mut env = std::collections::BTreeMap::new();
+    env.insert(
+        "SYSTEMROOT".to_string(),
+        temp.path().to_string_lossy().to_string(),
+    );
+    env.insert(
+        "APPDATA".to_string(),
+        r"C:\Users\Alice\AppData\Roaming".to_string(),
+    );
+    env.insert(
+        "SECRET_API_TOKEN".to_string(),
+        "should-not-forward".to_string(),
+    );
+    let ctx = PathContext::with_env(env);
+    let safe_env = ctx.relevant_path_env();
+    assert!(safe_env.contains_key("APPDATA"));
+    assert!(safe_env.contains_key("SYSTEMROOT"));
+    assert!(!safe_env.contains_key("SECRET_API_TOKEN"));
+
+    // Only examine ScheduledTask entries returned by the machine scan (HKLM/ProgramData may vary).
+    let (machine_entries, unreadable) = scan_machine_startup_with_stats(&ctx);
+    assert_eq!(unreadable, 0);
+    let tasks: Vec<_> = machine_entries
+        .iter()
+        .filter(|e| e.source == StartupSource::ScheduledTask)
+        .collect();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].name, "FYPOSTestTask");
+    assert_eq!(tasks[0].command, r"C:\Tools\fypostest.exe --check");
+
+    // Merging preserves the logged-in user's HKCU entry verbatim.
+    let user_entry = StartupEntry {
+        source: StartupSource::RegistryHkcuRun,
+        name: "AliceApp".to_string(),
+        command: r"C:\Users\Alice\AppData\Local\Alice\app.exe".to_string(),
+        executable_path: Some(r"C:\Users\Alice\AppData\Local\Alice\app.exe".to_string()),
+        sha256: None,
+        signature_valid: None,
+        signer: None,
+        target_path: None,
+        arguments: None,
+        trusted: false,
+    };
+    let merged = merge_startup_scans(vec![user_entry.clone()], machine_entries);
+    assert!(merged
+        .entries
+        .iter()
+        .any(|e| e.source == StartupSource::RegistryHkcuRun && e.name == "AliceApp"));
+    assert!(merged
+        .entries
+        .iter()
+        .any(|e| e.source == StartupSource::ScheduledTask && e.name == "FYPOSTestTask"));
+}
+
+#[test]
+fn restore_missing_decoys_respects_arm_state_app_gone_no_overwrite_and_daily_limit() {
+    let temp = TempDir::new().unwrap();
+    let app_dir = temp.path().join("FakeApp");
+    fs::create_dir_all(&app_dir).unwrap();
+    let marker = app_dir.join("FakeApp.exe");
+    fs::write(&marker, b"bin").unwrap();
+
+    let generic_a = temp.path().join("passwords.txt");
+    let generic_b = temp.path().join("seed.txt");
+    let app_decoy = app_dir.join("app_wallet.txt");
+
+    let spec = DecoySpec {
+        decoys: vec![
+            DecoyEntry {
+                id: "home-passwords".to_string(),
+                category: "Files".to_string(),
+                kind: "file".to_string(),
+                default: true,
+                hideable: false,
+                first_in_line: false,
+                shared_sdk: false,
+                experimental: None,
+                root: None,
+                user_data: None,
+                inside: None,
+                within: None,
+                profiles: None,
+                profile_dir: None,
+                markers: vec![],
+                hosts: vec![],
+                requires: vec![],
+                owners: vec![],
+                signer: None,
+                files: vec![
+                    DecoyFile {
+                        role: "passwords".to_string(),
+                        audit: false,
+                        text: true,
+                        path: generic_a.to_string_lossy().to_string(),
+                    },
+                    DecoyFile {
+                        role: "seed".to_string(),
+                        audit: false,
+                        text: true,
+                        path: generic_b.to_string_lossy().to_string(),
+                    },
+                ],
+                registry: vec![],
+            },
+            DecoyEntry {
+                id: "fake-app".to_string(),
+                category: "Apps".to_string(),
+                kind: "app".to_string(),
+                default: false,
+                hideable: true,
+                first_in_line: false,
+                shared_sdk: false,
+                experimental: None,
+                root: None,
+                user_data: None,
+                inside: None,
+                within: None,
+                profiles: None,
+                profile_dir: None,
+                markers: vec![marker.to_string_lossy().to_string()],
+                hosts: vec![],
+                requires: vec![],
+                owners: vec![],
+                signer: None,
+                files: vec![DecoyFile {
+                    role: "wallet".to_string(),
+                    audit: false,
+                    text: true,
+                    path: app_decoy.to_string_lossy().to_string(),
+                }],
+                registry: vec![],
+            },
+        ],
+        ..DecoySpec::default()
+    };
+
+    let ctx = PathContext::with_env(std::collections::BTreeMap::<String, String>::new());
+    let manager = DecoyManager::new(spec.clone());
+    let mut manifest = DecoyManifest::default();
+    manager
+        .plant_decoy("home-passwords", &ctx, &mut manifest)
+        .unwrap();
+    manager
+        .plant_decoy("fake-app", &ctx, &mut manifest)
+        .unwrap();
+    assert!(generic_a.exists() && generic_b.exists() && app_decoy.exists());
+
+    let mut state = DecoyRestoreState::default();
+
+    // 1. Delete BOTH files of home-passwords together -> counts as ONE deletion, restores both.
+    fs::remove_file(&generic_a).unwrap();
+    fs::remove_file(&generic_b).unwrap();
+    let s1 = restore_missing_decoys(&mut manifest, &spec, &ctx, &mut state, "2026-12-27");
+    assert_eq!(s1.restored, vec!["home-passwords".to_string()]);
+    assert_eq!(s1.files_restored, 2);
+    assert!(s1.newly_paused.is_empty());
+    assert!(generic_a.exists() && generic_b.exists());
+    assert_eq!(state.decoys["home-passwords"].deletions_today, 1);
+
+    // 2. Delete once more -> 2nd restore.
+    fs::remove_file(&generic_a).unwrap();
+    let s2 = restore_missing_decoys(&mut manifest, &spec, &ctx, &mut state, "2026-12-27");
+    assert_eq!(s2.restored, vec!["home-passwords".to_string()]);
+    assert!(generic_a.exists());
+    assert_eq!(state.decoys["home-passwords"].deletions_today, 2);
+
+    // 3. Delete a 3rd time today -> STOP restoring and flag for user confirmation on screen.
+    fs::remove_file(&generic_a).unwrap();
+    let s3 = restore_missing_decoys(&mut manifest, &spec, &ctx, &mut state, "2026-12-27");
+    assert!(s3.restored.is_empty());
+    assert_eq!(s3.newly_paused, vec!["home-passwords".to_string()]);
+    assert!(!generic_a.exists());
+    assert!(state.decoys["home-passwords"].paused_awaiting_user);
+
+    // 4. Subsequent tick same day stays paused with no duplicate newly_paused alert.
+    let s4 = restore_missing_decoys(&mut manifest, &spec, &ctx, &mut state, "2026-12-27");
+    assert!(s4.restored.is_empty());
+    assert!(s4.newly_paused.is_empty());
+    assert!(!generic_a.exists());
+
+    // 5. Next local day resets the daily counter and restores again.
+    let s5 = restore_missing_decoys(&mut manifest, &spec, &ctx, &mut state, "2026-12-28");
+    assert_eq!(s5.restored, vec!["home-passwords".to_string()]);
+    assert!(generic_a.exists());
+    assert!(!state.decoys["home-passwords"].paused_awaiting_user);
+
+    // 6. Existing file is NEVER overwritten even if still tracked in manifest.
+    fs::write(&generic_a, b"USER_REAL_CONTENT").unwrap();
+    let s6 = restore_missing_decoys(&mut manifest, &spec, &ctx, &mut state, "2026-12-28");
+    assert!(s6.restored.is_empty());
+    assert_eq!(fs::read(&generic_a).unwrap(), b"USER_REAL_CONTENT");
+
+    // 7. App-dependent decoy whose imitated app is gone (marker deleted) is NEVER restored.
+    fs::remove_file(&marker).unwrap();
+    fs::remove_file(&app_decoy).unwrap();
+    let s7 = restore_missing_decoys(&mut manifest, &spec, &ctx, &mut state, "2026-12-28");
+    assert!(s7.restored.is_empty());
+    assert!(!app_decoy.exists());
+
+    // 8. Disarmed decoy (removed from manifest) is NEVER restored, and stale state is pruned.
+    manifest.remove_by_path(&generic_a);
+    manifest.remove_by_path(&generic_b);
+    fs::remove_file(&generic_a).unwrap();
+    let s8 = restore_missing_decoys(&mut manifest, &spec, &ctx, &mut state, "2026-12-28");
+    assert!(s8.restored.is_empty());
+    assert!(!generic_a.exists());
+    assert!(!state.decoys.contains_key("home-passwords"));
+}
+
+#[test]
+fn missing_startup_program_normalizes_and_separates_admin_leftover_from_user_writable() {
+    let mut env = std::collections::BTreeMap::new();
+    env.insert("PROGRAMFILES".to_string(), r"C:\Program Files".to_string());
+    env.insert(
+        "LOCALAPPDATA".to_string(),
+        r"C:\Users\Alice\AppData\Local".to_string(),
+    );
+    let ctx = PathContext::with_env(env);
+
+    // Normalize handles quotes, env vars, \\?\ and \\?\UNC\ prefixes.
+    assert_eq!(
+        normalize_startup_exe_path(r#""\\?\%ProgramFiles%\Old App\old.exe""#, &ctx).as_deref(),
+        Some(r"C:\Program Files\Old App\old.exe")
+    );
+    assert_eq!(
+        normalize_startup_exe_path(r"\\?\UNC\server\share\old.exe", &ctx).as_deref(),
+        Some(r"\\server\share\old.exe")
+    );
+
+    let admin_acl = r"
+C:\Program Files NT AUTHORITY\SYSTEM:(OI)(CI)(F)
+                 BUILTIN\Administrators:(OI)(CI)(F)
+                 BUILTIN\Users:(OI)(CI)(RX)
+";
+    let user_acl = r"
+C:\CustomDir BUILTIN\Users:(OI)(CI)(M)
+             BUILTIN\Administrators:(OI)(CI)(F)
+";
+
+    // Missing program in an admin-only folder (with quotes, env var, and \\?\ prefix):
+    // neutral leftover — NOT suspicious and never says "signature could not be verified".
+    let admin_leftover = StartupEntry {
+        source: StartupSource::RegistryHklmRun,
+        name: "OldVendorApp".to_string(),
+        command: r#""\\?\%ProgramFiles%\Old Vendor\old.exe" --tray"#.to_string(),
+        executable_path: None,
+        sha256: None,
+        signature_valid: None,
+        signer: None,
+        target_path: None,
+        arguments: None,
+        trusted: false,
+    };
+    assert!(is_admin_only_missing_path_with_acl(
+        r#""\\?\%ProgramFiles%\Old Vendor\old.exe""#,
+        &ctx,
+        Some(admin_acl),
+    ));
+    let admin_reasons =
+        assess_suspicious_entry_with_acl(&admin_leftover, &ctx, true, Some(admin_acl));
+    assert!(
+        admin_reasons.is_empty(),
+        "expected neutral admin-only leftover, got {admin_reasons:?}"
+    );
+
+    // Missing program in a user-writable folder (Users / %LOCALAPPDATA%):
+    // STILL flagged, and never says "signature could not be verified".
+    let user_missing = StartupEntry {
+        source: StartupSource::RegistryHkcuRun,
+        name: "GoneUserApp".to_string(),
+        command: r#""\\?\%LOCALAPPDATA%\GoneApp\app.exe""#.to_string(),
+        executable_path: None,
+        sha256: None,
+        signature_valid: None,
+        signer: None,
+        target_path: None,
+        arguments: None,
+        trusted: false,
+    };
+    assert!(!is_admin_only_missing_path_with_acl(
+        r#""\\?\%LOCALAPPDATA%\GoneApp\app.exe""#,
+        &ctx,
+        Some(admin_acl),
+    ));
+    let user_reasons = assess_suspicious_entry_with_acl(&user_missing, &ctx, true, Some(admin_acl));
+    assert!(user_reasons
+        .iter()
+        .any(|r| r.contains("user-writable folder")));
+    assert!(!user_reasons
+        .iter()
+        .any(|r| r.contains("signature could not be verified")));
+
+    // Missing program in a custom folder whose ACL grants Users:(M): ALSO flagged.
+    let custom_missing = StartupEntry {
+        source: StartupSource::RegistryHklmRun,
+        name: "CustomWritableApp".to_string(),
+        command: r"C:\CustomDir\Sub\app.exe".to_string(),
+        executable_path: Some(r"C:\CustomDir\Sub\app.exe".to_string()),
+        sha256: None,
+        signature_valid: None,
+        signer: None,
+        target_path: None,
+        arguments: None,
+        trusted: false,
+    };
+    let custom_reasons =
+        assess_suspicious_entry_with_acl(&custom_missing, &ctx, true, Some(user_acl));
+    assert!(custom_reasons
+        .iter()
+        .any(|r| r.contains("user-writable folder")));
+    assert!(!custom_reasons
+        .iter()
+        .any(|r| r.contains("signature could not be verified")));
+
+    // Existing file whose signature check could not run still reports verification failure.
+    let existing_unverified_reasons =
+        assess_suspicious_entry_with_acl(&custom_missing, &ctx, false, Some(admin_acl));
+    assert!(existing_unverified_reasons
+        .iter()
+        .any(|r| r.contains("signature could not be verified")));
 }
