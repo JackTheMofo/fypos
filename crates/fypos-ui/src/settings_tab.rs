@@ -1,20 +1,35 @@
 //! Tab 4: Settings — unified protection status + "Turn on protection", manual options under
 //! "Advanced", admin-rights note, and structured per-step Test Fire output.
 
-use eframe::egui::{self, RichText, ScrollArea};
-use fypos_core::{Config, ProtectionState, StartupMode, CONFIG_PATH, DATA_DIR};
+use eframe::egui::{self, RichText, ScrollArea, Stroke};
+use fypos_core::{
+    format_utc_iso_as_local, normalize_exe_path, AllowedProgramFileStatus, Config, ProtectionState,
+    CONFIG_PATH, DATA_DIR,
+};
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
-use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
+use std::time::{Duration, Instant};
 
+use crate::elevated::{
+    detect_install_state, install_task_elevated, uninstall_all_elevated,
+    uninstall_autostart_elevated, InstallState,
+};
+use crate::icons::{IconCache, ICON_DISPLAY_PX};
 use crate::theme::{
-    badge, card_frame, detect_daemon_exe_path, BAD_BG, BAD_FG, NEUTRAL_BG, NEUTRAL_FG, OK_BG,
-    OK_FG, TEXT_MUTED, WARN_BG, WARN_FG,
+    badge, card_frame, classify_admin_error, confirm_dialog, detect_daemon_exe_path,
+    middle_truncate, text_link, AppNotice, ConfirmAction, BAD_BG, BAD_FG, BG, BORDER, NEUTRAL_BG,
+    NEUTRAL_FG, OK_BG, OK_FG, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARN_BG, WARN_FG,
 };
 
-const SERVICE_NAME: &str = "FYPOS";
-const TASK_NAME: &str = "FYPOS";
+#[derive(Debug, Clone, Default)]
+pub struct SettingsActions {
+    pub save_config: bool,
+    pub refresh_decoys: bool,
+    pub start_daemon: bool,
+    pub notice: Option<AppNotice>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TestFireStep {
@@ -23,19 +38,23 @@ struct TestFireStep {
 }
 
 pub struct SettingsTab {
-    startup_mode: StartupMode,
+    install_state: InstallState,
     daemon_exe_path: String,
     test_fire_rx: Option<Receiver<String>>,
     test_fire_raw: Option<String>,
     test_fire_steps: Vec<TestFireStep>,
     confirm_uninstall_all: bool,
-    status_message: Option<String>,
+    confirm_remove_allowed: Option<String>,
+    expanded_allowed_details: HashSet<String>,
+    copied_feedback: Option<(String, Instant)>,
+    #[cfg(debug_assertions)]
+    advanced_default_open: bool,
 }
 
 impl SettingsTab {
     pub fn new() -> Self {
         Self {
-            startup_mode: StartupMode::default(),
+            install_state: detect_install_state(),
             daemon_exe_path: detect_daemon_exe_path()
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_default(),
@@ -43,8 +62,33 @@ impl SettingsTab {
             test_fire_raw: None,
             test_fire_steps: Vec::new(),
             confirm_uninstall_all: false,
-            status_message: None,
+            confirm_remove_allowed: None,
+            expanded_allowed_details: HashSet::new(),
+            copied_feedback: None,
+            #[cfg(debug_assertions)]
+            advanced_default_open: false,
         }
+    }
+
+    pub fn refresh_install_state(&mut self) {
+        self.install_state = detect_install_state();
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn expand_allowed_detail_for_preview(&mut self, path: &str) {
+        self.expanded_allowed_details
+            .insert(normalize_exe_path(path));
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn set_confirm_remove_for_preview(&mut self, path: &str) {
+        self.confirm_remove_allowed = Some(normalize_exe_path(path));
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn expand_advanced_for_preview(&mut self, state: InstallState) {
+        self.advanced_default_open = true;
+        self.install_state = state;
     }
 
     pub fn ui(
@@ -52,10 +96,15 @@ impl SettingsTab {
         ui: &mut egui::Ui,
         config: &mut Config,
         protection_state: &ProtectionState,
-        save_config: &mut bool,
-        remove_all_decoys: &mut bool,
-        start_daemon: &mut bool,
-    ) {
+        armed_decoys_count: usize,
+        allowed_program_statuses: &BTreeMap<String, AllowedProgramFileStatus>,
+        icons: &mut IconCache,
+    ) -> SettingsActions {
+        let mut actions = SettingsActions::default();
+        let save_config = &mut actions.save_config;
+        let refresh_decoys = &mut actions.refresh_decoys;
+        let start_daemon = &mut actions.start_daemon;
+        let notice = &mut actions.notice;
         if let Some(rx) = &self.test_fire_rx {
             if let Ok(output) = rx.try_recv() {
                 self.test_fire_steps = parse_test_fire_steps(&output);
@@ -70,9 +119,14 @@ impl SettingsTab {
         ScrollArea::vertical()
             .id_salt("settings_scroll")
             .show(ui, |ui| {
+                // Consistent full width for every Settings card (accounting for card_frame padding + scrollbar).
+                let card_inner_w = (ui.available_width() - 38.0_f32 - 8.0_f32).max(220.0_f32);
+
                 // One unified protection status card.
                 card_frame().show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
+                    ui.set_width(card_inner_w);
+                    ui.set_max_width(card_inner_w);
+                    crate::theme::row_centered_wrapped(ui, |ui| {
                         ui.label(RichText::new("Protection Status").strong());
                         match protection_state {
                             ProtectionState::Protected => badge(ui, "Protected", OK_FG, OK_BG),
@@ -138,7 +192,9 @@ impl SettingsTab {
 
                 // Test Fire card with explicit ETW bypass disclosure and pass/fail steps.
                 card_frame().show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
+                    ui.set_width(card_inner_w);
+                    ui.set_max_width(card_inner_w);
+                    crate::theme::row_centered_wrapped(ui, |ui| {
                         ui.label(RichText::new("Test Fire (Self-Check)").strong());
                         if self.test_fire_rx.is_some() {
                             badge(ui, "running...", NEUTRAL_FG, NEUTRAL_BG);
@@ -170,7 +226,7 @@ impl SettingsTab {
                     if !self.test_fire_steps.is_empty() {
                         ui.add_space(8.0_f32);
                         for step in &self.test_fire_steps {
-                            ui.horizontal_wrapped(|ui| {
+                            crate::theme::row_centered_wrapped(ui, |ui| {
                                 if step.passed {
                                     badge(ui, "PASS", OK_FG, OK_BG);
                                 } else {
@@ -197,38 +253,374 @@ impl SettingsTab {
 
                 // Allowed programs card ("Always allow" list keyed by path + SHA-256).
                 card_frame().show(ui, |ui| {
-                    ui.label(RichText::new("Allowed programs").strong());
+                    ui.set_width(card_inner_w);
+                    ui.set_max_width(card_inner_w);
+                    let count = config.allowed_programs.len();
+                    crate::theme::row_centered_wrapped(ui, |ui| {
+                        ui.label(RichText::new("Allowed programs").strong());
+                        if count > 0 {
+                            badge(ui, &count.to_string(), NEUTRAL_FG, NEUTRAL_BG);
+                        }
+                    });
                     ui.add_space(4.0_f32);
                     ui.label(
                         RichText::new(
-                            "Matched by path and SHA-256. If a program updates or its file changes, you will need to allow it again.",
+                            "Matched by exact path and SHA-256. If a program updates or its file changes, you will need to allow it again.",
                         )
                         .color(TEXT_MUTED),
                     );
-                    ui.add_space(6.0_f32);
-                    if config.allowed_programs.is_empty() {
-                        ui.label(RichText::new("No allowed programs yet.").color(TEXT_MUTED));
-                    } else {
-                        let mut remove_path: Option<String> = None;
-                        for prog in &config.allowed_programs {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new(&prog.path).monospace());
-                                let short_hash = &prog.sha256[..12.min(prog.sha256.len())];
-                                ui.label(
-                                    RichText::new(format!("sha256:{short_hash}"))
-                                        .color(TEXT_MUTED)
-                                        .monospace(),
+                    ui.add_space(10.0_f32);
+
+                    if count == 0 {
+                        egui::Frame::none()
+                            .fill(BG)
+                            .stroke(Stroke::new(1.0_f32, BORDER))
+                            .rounding(egui::Rounding::same(6.0_f32))
+                            .inner_margin(egui::Margin::symmetric(14.0_f32, 14.0_f32))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let (icon_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width(), 28.0_f32),
+                                    egui::Sense::hover(),
                                 );
-                                if ui.button("Remove").clicked() {
-                                    remove_path = Some(prog.path.clone());
-                                }
+                                let ic = egui::pos2(
+                                    icon_rect.left() + ICON_DISPLAY_PX * 0.5_f32,
+                                    icon_rect.center().y,
+                                );
+                                icons.paint_icon_name(ui, ic, "file", TEXT_MUTED);
+                                ui.painter().text(
+                                    egui::pos2(
+                                        icon_rect.left() + ICON_DISPLAY_PX + 10.0_f32,
+                                        icon_rect.center().y,
+                                    ),
+                                    egui::Align2::LEFT_CENTER,
+                                    "No allowed programs yet.",
+                                    egui::FontId::new(14.0_f32, crate::theme::inter_semi_family()),
+                                    TEXT_PRIMARY,
+                                );
+                                ui.add_space(4.0_f32);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "When you choose \"Always allow\" on a held program in Activity, that exact file will appear here so FYPOS won't freeze it again.",
+                                        )
+                                        .color(TEXT_MUTED),
+                                    )
+                                    .wrap(),
+                                );
                             });
-                            ui.separator();
+                    } else {
+                        // Clear expired copy confirmation toast.
+                        if let Some((_, at)) = &self.copied_feedback {
+                            if at.elapsed() > Duration::from_millis(1600) {
+                                self.copied_feedback = None;
+                            }
                         }
-                        if let Some(p) = remove_path {
-                            config.remove_allowed_program(&p);
-                            *save_config = true;
-                            self.status_message = Some(format!("Removed '{p}' from Allowed programs."));
+
+                        let programs = config.allowed_programs.clone();
+                        for (idx, prog) in programs.iter().enumerate() {
+                            let key = normalize_exe_path(&prog.path);
+                            let (file_name, folder) = split_file_and_folder(&prog.path);
+                            let warning = allowed_program_warning(
+                                allowed_program_statuses.get(&key).copied(),
+                            );
+                            let is_expanded = self.expanded_allowed_details.contains(&key);
+
+                            let row_w = ui.available_width();
+                            let row_h = 48.0_f32;
+                            let (row_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(row_w, row_h),
+                                egui::Sense::hover(),
+                            );
+                            let cy = row_rect.center().y;
+
+                            // Left icon centered vertically across the two-line name/folder block.
+                            let icon_center = egui::pos2(
+                                row_rect.left() + ICON_DISPLAY_PX * 0.5_f32,
+                                cy,
+                            );
+                            icons.paint_icon_name(ui, icon_center, "file", TEXT_SECONDARY);
+
+                            // Right side: "Details" toggle link + "Remove" button, vertically centered.
+                            let btn_pad_x = ui.spacing().button_padding.x * 2.0_f32;
+                            let remove_text_w = ui
+                                .painter()
+                                .layout_no_wrap(
+                                    "Remove".to_string(),
+                                    egui::FontId::new(14.0_f32, crate::theme::inter_semi_family()),
+                                    TEXT_PRIMARY,
+                                )
+                                .size()
+                                .x;
+                            let remove_btn_size =
+                                egui::vec2((remove_text_w + btn_pad_x + 4.0_f32).max(86.0_f32), 32.0_f32);
+                            let remove_rect = egui::Rect::from_min_size(
+                                egui::pos2(
+                                    row_rect.right() - remove_btn_size.x,
+                                    cy - remove_btn_size.y * 0.5_f32,
+                                ),
+                                remove_btn_size,
+                            );
+                            let details_label = if is_expanded { "Hide details" } else { "Details" };
+                            let details_w = ui
+                                .painter()
+                                .layout_no_wrap(
+                                    details_label.to_string(),
+                                    egui::FontId::new(14.0_f32, crate::theme::inter_medium_family()),
+                                    TEXT_PRIMARY,
+                                )
+                                .size()
+                                .x
+                                + 8.0_f32;
+                            let details_h = 24.0_f32;
+                            let details_rect = egui::Rect::from_min_size(
+                                egui::pos2(
+                                    remove_rect.left() - 14.0_f32 - details_w,
+                                    cy - details_h * 0.5_f32,
+                                ),
+                                egui::vec2(details_w, details_h),
+                            );
+
+                            let text_left = row_rect.left() + ICON_DISPLAY_PX + 12.0_f32;
+                            let text_right = (details_rect.left() - 12.0_f32).max(text_left + 40.0_f32);
+                            let text_w = (text_right - text_left).max(40.0_f32);
+
+                            // Top line: bold file name + optional warning badge (Missing / Changed).
+                            let name_font =
+                                egui::FontId::new(14.5_f32, crate::theme::inter_semi_family());
+                            let top_cy = cy - 9.0_f32;
+                            let name_galley =
+                                ui.painter().layout_no_wrap(file_name.to_string(), name_font, TEXT_PRIMARY);
+                            let name_w = name_galley.size().x;
+                            ui.painter().galley(
+                                egui::pos2(text_left, top_cy - name_galley.size().y * 0.5_f32),
+                                name_galley,
+                                TEXT_PRIMARY,
+                            );
+
+                            if let Some((badge_text, tooltip)) = warning {
+                                let b_font =
+                                    egui::FontId::new(12.0_f32, crate::theme::inter_semi_family());
+                                let b_galley = ui.painter().layout_no_wrap(
+                                    badge_text.to_string(),
+                                    b_font,
+                                    WARN_FG,
+                                );
+                                let b_size = egui::vec2(
+                                    b_galley.size().x + 14.0_f32,
+                                    (b_galley.size().y + 4.0_f32).max(20.0_f32),
+                                );
+                                let bx = text_left + name_w + 8.0_f32;
+                                if bx + b_size.x <= text_right {
+                                    let b_rect = egui::Rect::from_min_size(
+                                        egui::pos2(bx, top_cy - b_size.y * 0.5_f32),
+                                        b_size,
+                                    );
+                                    ui.painter().rect(
+                                        b_rect,
+                                        egui::Rounding::same(4.0_f32),
+                                        WARN_BG,
+                                        Stroke::new(1.0_f32, WARN_FG),
+                                    );
+                                    ui.painter().galley(
+                                        egui::pos2(
+                                            b_rect.center().x - b_galley.size().x * 0.5_f32,
+                                            b_rect.center().y - b_galley.size().y * 0.5_f32,
+                                        ),
+                                        b_galley,
+                                        WARN_FG,
+                                    );
+                                    ui.interact(
+                                        b_rect,
+                                        ui.make_persistent_id(("allowed_warn", &key)),
+                                        egui::Sense::hover(),
+                                    )
+                                    .on_hover_text(tooltip);
+                                }
+                            }
+
+                            // Bottom line: muted folder path, shortened in the middle to fit width.
+                            let bot_cy = cy + 10.0_f32;
+                            let approx_chars = ((text_w / 6.9_f32).floor() as usize).max(18);
+                            let short_folder = middle_truncate(&folder, approx_chars);
+                            let folder_font =
+                                egui::FontId::new(12.5_f32, egui::FontFamily::Proportional);
+                            let folder_galley = ui.painter().layout_no_wrap(
+                                short_folder,
+                                folder_font,
+                                TEXT_MUTED,
+                            );
+                            ui.painter().galley(
+                                egui::pos2(text_left, bot_cy - folder_galley.size().y * 0.5_f32),
+                                folder_galley,
+                                TEXT_MUTED,
+                            );
+
+                            // Interactive Details link.
+                            let details_resp = ui.allocate_new_ui(
+                                egui::UiBuilder::new().max_rect(details_rect),
+                                |ui| text_link(ui, details_label),
+                            );
+                            if details_resp.inner.clicked() {
+                                if is_expanded {
+                                    self.expanded_allowed_details.remove(&key);
+                                } else {
+                                    self.expanded_allowed_details.insert(key.clone());
+                                }
+                            }
+
+                            // Interactive right-aligned, vertically centered Remove button.
+                            let remove_resp = ui.allocate_new_ui(
+                                egui::UiBuilder::new().max_rect(remove_rect),
+                                |ui| {
+                                    ui.add_sized(
+                                        remove_btn_size,
+                                        egui::Button::new("Remove").wrap_mode(egui::TextWrapMode::Extend),
+                                    )
+                                },
+                            );
+                            if remove_resp.inner.clicked() {
+                                self.confirm_remove_allowed = Some(key.clone());
+                            }
+
+                            // Expandable Details inset: full path + Copy, SHA-256 + Copy, date added if recorded.
+                            if is_expanded {
+                                ui.add_space(6.0_f32);
+                                egui::Frame::none()
+                                    .fill(BG)
+                                    .stroke(Stroke::new(1.0_f32, BORDER))
+                                    .rounding(egui::Rounding::same(6.0_f32))
+                                    .inner_margin(egui::Margin::symmetric(12.0_f32, 10.0_f32))
+                                    .show(ui, |ui| {
+                                        let inset_w = ui.available_width();
+                                        ui.set_width(inset_w);
+                                        let label_w = 76.0_f32;
+                                        let copy_w = 74.0_f32;
+                                        let gap = 12.0_f32;
+                                        let val_w = (inset_w - label_w - copy_w - gap * 2.0_f32)
+                                            .max(80.0_f32);
+
+                                        let mut draw_detail_row =
+                                            |ui: &mut egui::Ui,
+                                             label: &str,
+                                             value: &str,
+                                             copy_id: Option<String>| {
+                                                ui.horizontal(|ui| {
+                                                    ui.allocate_ui_with_layout(
+                                                        egui::vec2(label_w, 24.0_f32),
+                                                        egui::Layout::left_to_right(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.label(
+                                                                RichText::new(label)
+                                                                    .color(TEXT_MUTED),
+                                                            );
+                                                        },
+                                                    );
+                                                    ui.add_space(gap * 0.5_f32);
+                                                    ui.allocate_ui_with_layout(
+                                                        egui::vec2(val_w, 24.0_f32),
+                                                        egui::Layout::left_to_right(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.set_width(val_w);
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(value)
+                                                                        .monospace()
+                                                                        .color(TEXT_SECONDARY),
+                                                                )
+                                                                .wrap(),
+                                                            );
+                                                        },
+                                                    );
+                                                    ui.add_space(gap * 0.5_f32);
+                                                    if let Some(cid) = copy_id {
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                let copied = self
+                                                                    .copied_feedback
+                                                                    .as_ref()
+                                                                    .is_some_and(|(id, _)| {
+                                                                        id == &cid
+                                                                    });
+                                                                let btn = ui.add_sized(
+                                                                    egui::vec2(copy_w, 28.0_f32),
+                                                                    egui::Button::new(if copied {
+                                                                        "Copied"
+                                                                    } else {
+                                                                        "Copy"
+                                                                    })
+                                                                    .wrap_mode(
+                                                                        egui::TextWrapMode::Extend,
+                                                                    ),
+                                                                );
+                                                                if btn.clicked() {
+                                                                    ui.ctx().copy_text(
+                                                                        value.to_string(),
+                                                                    );
+                                                                    self.copied_feedback = Some((
+                                                                        cid,
+                                                                        Instant::now(),
+                                                                    ));
+                                                                }
+                                                            },
+                                                        );
+                                                    }
+                                                });
+                                            };
+
+                                        draw_detail_row(
+                                            ui,
+                                            "Full path",
+                                            &prog.path,
+                                            Some(format!("path:{key}")),
+                                        );
+                                        ui.add_space(6.0_f32);
+                                        draw_detail_row(
+                                            ui,
+                                            "SHA-256",
+                                            &prog.sha256,
+                                            Some(format!("sha:{key}")),
+                                        );
+                                        if let Some(added_at) = prog
+                                            .added_at
+                                            .as_deref()
+                                            .filter(|s| !s.trim().is_empty())
+                                        {
+                                            ui.add_space(6.0_f32);
+                                            draw_detail_row(
+                                                ui,
+                                                "Added",
+                                                &format_utc_iso_as_local(added_at),
+                                                None,
+                                            );
+                                        }
+                                    });
+                            }
+
+                            // Divider ONLY between rows (never above first or below last).
+                            if idx + 1 < programs.len() {
+                                ui.add_space(8.0_f32);
+                                let div_w = ui.available_width();
+                                let (div_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(div_w, 1.0_f32),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(div_rect.left(), div_rect.center().y),
+                                        egui::pos2(div_rect.right(), div_rect.center().y),
+                                    ],
+                                    Stroke::new(1.0_f32, BORDER),
+                                );
+                                ui.add_space(8.0_f32);
+                            }
                         }
                     }
                 });
@@ -237,13 +629,19 @@ impl SettingsTab {
 
                 // Manual options collapsed under Advanced.
                 card_frame().show(ui, |ui| {
+                    ui.set_width(card_inner_w);
+                    ui.set_max_width(card_inner_w);
+                    #[cfg(debug_assertions)]
+                    let open_adv = self.advanced_default_open;
+                    #[cfg(not(debug_assertions))]
+                    let open_adv = false;
                     egui::CollapsingHeader::new(RichText::new("Advanced").strong())
-                        .default_open(false)
+                        .default_open(open_adv)
                         .show(ui, |ui| {
                             ui.add_space(4.0_f32);
                             ui.label(
                                 RichText::new(
-                                    "Administrator rights are required for: installing/uninstalling services or elevated tasks, live ETW file monitoring, adding/removing firewall rules, and disabling system tasks/HKLM keys.",
+                                    "Administrator permission (UAC) is requested for installing or removing the startup task, uninstalling decoys, live ETW monitoring, firewall rules, and disabling system startup entries.",
                                 )
                                 .color(TEXT_MUTED),
                             );
@@ -283,10 +681,24 @@ impl SettingsTab {
                             ui.separator();
                             ui.add_space(8.0_f32);
 
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("fypos-daemon.exe:").color(TEXT_MUTED));
-                                ui.text_edit_singleline(&mut self.daemon_exe_path);
-                                if ui.button("Browse...").clicked() {
+                            ui.horizontal(|ui| {
+                                let label_resp =
+                                    ui.label(RichText::new("fypos-daemon.exe:").color(TEXT_MUTED));
+                                let browse_w = 88.0_f32;
+                                let edit_w = (ui.available_width() - browse_w - 10.0_f32)
+                                    .max(120.0_f32);
+                                let _ = label_resp;
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.daemon_exe_path)
+                                        .desired_width(edit_w),
+                                );
+                                if ui
+                                    .add_sized(
+                                        egui::vec2(browse_w, 30.0_f32),
+                                        egui::Button::new("Browse..."),
+                                    )
+                                    .clicked()
+                                {
                                     if let Some(p) = rfd::FileDialog::new()
                                         .add_filter("Executable", &["exe"])
                                         .pick_file()
@@ -295,39 +707,81 @@ impl SettingsTab {
                                     }
                                 }
                             });
-                            ui.add_space(6.0_f32);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("Startup mode:").color(TEXT_MUTED));
-                                ui.selectable_value(
-                                    &mut self.startup_mode,
-                                    StartupMode::WindowsService,
-                                    "Windows Service",
-                                );
-                                ui.selectable_value(
-                                    &mut self.startup_mode,
-                                    StartupMode::ScheduledTask,
-                                    "Elevated Scheduled Task",
-                                );
+                            ui.add_space(8.0_f32);
+                            crate::theme::row_centered_wrapped(ui, |ui| {
+                                ui.label(RichText::new("Startup task:").color(TEXT_MUTED));
+                                let (fg, bg) = if self.install_state.task_installed {
+                                    (OK_FG, OK_BG)
+                                } else if self.install_state.service_installed {
+                                    (WARN_FG, WARN_BG)
+                                } else {
+                                    (NEUTRAL_FG, NEUTRAL_BG)
+                                };
+                                badge(ui, self.install_state.summary(), fg, bg);
+                                if ui.small_button("Refresh").clicked() {
+                                    self.refresh_install_state();
+                                }
                             });
                             ui.add_space(6.0_f32);
-                            ui.horizontal_wrapped(|ui| match self.startup_mode {
-                                StartupMode::WindowsService => {
-                                    if ui.button("Install Windows Service").clicked() {
-                                        self.status_message =
-                                            Some(install_service(&self.daemon_exe_path));
+                            ui.horizontal_wrapped(|ui| {
+                                let can_install = !self.install_state.task_installed;
+                                let install_resp = ui.add_enabled(
+                                    can_install,
+                                    egui::Button::new("Install startup task (at logon)"),
+                                );
+                                if !can_install {
+                                    install_resp
+                                        .on_disabled_hover_text("The startup task is already installed.");
+                                } else if install_resp.clicked() {
+                                    match install_task_elevated(&self.daemon_exe_path) {
+                                        Ok(()) => {
+                                            *notice = Some(AppNotice::success(
+                                                "Installed the elevated startup task.",
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            *notice = Some(classify_admin_error(
+                                                "install",
+                                                &format!("{err:#}"),
+                                            ));
+                                        }
                                     }
-                                    if ui.button("Uninstall Service").clicked() {
-                                        self.status_message = Some(uninstall_service());
-                                    }
+                                    self.refresh_install_state();
                                 }
-                                StartupMode::ScheduledTask | StartupMode::Disabled => {
-                                    if ui.button("Install Elevated Task (at logon)").clicked() {
-                                        self.status_message =
-                                            Some(install_task(&self.daemon_exe_path));
+
+                                let can_uninstall_task = self.install_state.any_installed();
+                                let uninstall_label = if self.install_state.service_installed
+                                    && !self.install_state.task_installed
+                                {
+                                    "Remove legacy service"
+                                } else if self.install_state.service_installed {
+                                    "Uninstall task & legacy service"
+                                } else {
+                                    "Uninstall startup task"
+                                };
+                                let uninstall_resp = ui.add_enabled(
+                                    can_uninstall_task,
+                                    egui::Button::new(uninstall_label),
+                                );
+                                if !can_uninstall_task {
+                                    uninstall_resp.on_disabled_hover_text(
+                                        "No FYPOS startup task or legacy service is installed.",
+                                    );
+                                } else if uninstall_resp.clicked() {
+                                    match uninstall_autostart_elevated() {
+                                        Ok(()) => {
+                                            *notice = Some(AppNotice::success(
+                                                "Removed the FYPOS startup task.",
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            *notice = Some(classify_admin_error(
+                                                "uninstall",
+                                                &format!("{err:#}"),
+                                            ));
+                                        }
                                     }
-                                    if ui.button("Uninstall Task").clicked() {
-                                        self.status_message = Some(uninstall_task());
-                                    }
+                                    self.refresh_install_state();
                                 }
                             });
 
@@ -344,11 +798,13 @@ impl SettingsTab {
                             ui.separator();
                             ui.add_space(8.0_f32);
 
+                            let can_uninstall_all =
+                                self.install_state.any_installed() || armed_decoys_count > 0;
                             if self.confirm_uninstall_all {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(
                                         RichText::new(
-                                            "Stop daemon, remove service/task, and delete tracked decoys?",
+                                            "Remove the startup task, any legacy FYPOS service, and all unmodified tracked decoys?",
                                         )
                                         .color(BAD_FG),
                                     );
@@ -356,37 +812,82 @@ impl SettingsTab {
                                         .button(RichText::new("Confirm Uninstall").color(BAD_FG))
                                         .clicked()
                                     {
-                                        let s_msg = uninstall_service();
-                                        let t_msg = uninstall_task();
-                                        *remove_all_decoys = true;
-                                        self.status_message = Some(format!("{s_msg} | {t_msg}"));
+                                        match uninstall_all_elevated() {
+                                            Ok(()) => {
+                                                *refresh_decoys = true;
+                                                *notice = Some(AppNotice::success(
+                                                    "Uninstalled startup entries and removed tracked decoys.",
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                *notice = Some(classify_admin_error(
+                                                    "uninstall",
+                                                    &format!("{err:#}"),
+                                                ));
+                                            }
+                                        }
+                                        self.refresh_install_state();
                                         self.confirm_uninstall_all = false;
                                     }
                                     if ui.button("Cancel").clicked() {
                                         self.confirm_uninstall_all = false;
                                     }
                                 });
-                            } else if ui
-                                .button(
-                                    RichText::new("Uninstall daemon & remove all decoys")
-                                        .color(BAD_FG),
-                                )
-                                .clicked()
-                            {
-                                self.confirm_uninstall_all = true;
+                            } else {
+                                let btn = ui.add_enabled(
+                                    can_uninstall_all,
+                                    egui::Button::new(
+                                        RichText::new("Uninstall daemon & remove all decoys")
+                                            .color(if can_uninstall_all {
+                                                BAD_FG
+                                            } else {
+                                                TEXT_MUTED
+                                            }),
+                                    ),
+                                );
+                                if !can_uninstall_all {
+                                    btn.on_disabled_hover_text(
+                                        "Nothing is installed and no decoys are armed.",
+                                    );
+                                } else if btn.clicked() {
+                                    self.confirm_uninstall_all = true;
+                                }
                             }
                         });
                 });
-
-                if let Some(msg) = &self.status_message {
-                    ui.add_space(8.0_f32);
-                    ui.add(egui::Label::new(RichText::new(msg).color(TEXT_MUTED)).wrap());
-                }
             });
-    }
 
-    pub fn set_status(&mut self, msg: String) {
-        self.status_message = Some(msg);
+        // Centered confirmation dialog for removing an allowed program.
+        if let Some(confirm_key) = self.confirm_remove_allowed.clone() {
+            let target_prog = config
+                .allowed_programs
+                .iter()
+                .find(|p| normalize_exe_path(&p.path) == confirm_key)
+                .cloned();
+            let Some(prog) = target_prog else {
+                self.confirm_remove_allowed = None;
+                return actions;
+            };
+            let (title, body) = remove_allowed_dialog_copy(&prog.path);
+            match confirm_dialog(ui.ctx(), "confirm_remove_allowed", &title, &body, "Remove") {
+                ConfirmAction::Confirm => {
+                    let (file_name, _) = split_file_and_folder(&prog.path);
+                    config.remove_allowed_program(&prog.path);
+                    self.expanded_allowed_details.remove(&confirm_key);
+                    self.confirm_remove_allowed = None;
+                    *save_config = true;
+                    *notice = Some(AppNotice::success(format!(
+                        "Removed {file_name} from Allowed programs."
+                    )));
+                }
+                ConfirmAction::Cancel => {
+                    self.confirm_remove_allowed = None;
+                }
+                ConfirmAction::None => {}
+            }
+        }
+
+        actions
     }
 
     fn start_test_fire(&mut self) {
@@ -405,15 +906,24 @@ impl SettingsTab {
         self.test_fire_steps.clear();
 
         thread::spawn(move || {
-            let result = Command::new(&exe).arg("--test-fire").output();
-            let text = match result {
-                Ok(out) => {
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    format!("exit {}\n{}{}", out.status, stdout, stderr)
-                }
-                Err(err) => format!("[FAIL] Failed to launch --test-fire: {err}"),
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let report_path = std::env::temp_dir().join(format!("fypos-test-fire-{nonce}.txt"));
+            let report_str = report_path.to_string_lossy().to_string();
+            let res = fypos_core::run_elevated(
+                Path::new(&exe),
+                &["--test-fire-to-file", &report_str],
+                true,
+            );
+            let text = match res {
+                Ok(()) => std::fs::read_to_string(&report_path).unwrap_or_else(|e| {
+                    format!("[FAIL] Test Fire finished, but report could not be read: {e}")
+                }),
+                Err(err) => format!("[FAIL] Failed to run Test Fire: {err:#}"),
             };
+            let _ = std::fs::remove_file(&report_path);
             let _ = tx.send(text);
         });
     }
@@ -439,73 +949,48 @@ fn parse_test_fire_steps(output: &str) -> Vec<TestFireStep> {
         .collect()
 }
 
-fn build_sc_create_args(exe_path: &str) -> Vec<String> {
-    vec![
-        "create".to_string(),
-        SERVICE_NAME.to_string(),
-        "binPath=".to_string(),
-        format!("\"{exe_path}\""),
-        "start=".to_string(),
-        "auto".to_string(),
-    ]
+/// Copy for the centered remove-allowed-program confirmation dialog.
+fn remove_allowed_dialog_copy(exe_path: &str) -> (String, String) {
+    let (file_name, _) = split_file_and_folder(exe_path);
+    (
+        format!("Remove {file_name}?"),
+        "FYPOS will freeze it again if it opens a decoy.".to_string(),
+    )
 }
 
-fn build_schtasks_create_args(exe_path: &str) -> Vec<String> {
-    vec![
-        "/Create".to_string(),
-        "/TN".to_string(),
-        TASK_NAME.to_string(),
-        "/SC".to_string(),
-        "ONLOGON".to_string(),
-        "/RL".to_string(),
-        "HIGHEST".to_string(),
-        "/TR".to_string(),
-        format!("\"{exe_path}\" --daemon"),
-        "/F".to_string(),
-    ]
+/// Split a Windows executable path into `(file_name, folder)`.
+fn split_file_and_folder(path: &str) -> (&str, String) {
+    let trimmed = path.trim();
+    if let Some(idx) = trimmed.rfind(['\\', '/']) {
+        let name = &trimmed[idx + 1..];
+        let dir = if idx == 0 {
+            &trimmed[..1]
+        } else if idx == 2 && trimmed.as_bytes().get(1) == Some(&b':') {
+            &trimmed[..3]
+        } else {
+            &trimmed[..idx]
+        };
+        if !name.is_empty() {
+            return (name, dir.to_string());
+        }
+    }
+    (trimmed, String::new())
 }
 
-fn install_service(exe_path: &str) -> String {
-    if exe_path.trim().is_empty() || !Path::new(exe_path).exists() {
-        return "Service install aborted: fypos-daemon.exe path does not exist.".to_string();
-    }
-    let args = build_sc_create_args(exe_path);
-    match Command::new("sc").args(&args).status() {
-        Ok(s) if s.success() => format!("Installed Windows Service '{SERVICE_NAME}'."),
-        Ok(s) => format!("sc.exe create exited with {s}."),
-        Err(e) => format!("failed to run sc.exe: {e}"),
-    }
-}
-
-fn uninstall_service() -> String {
-    let _ = Command::new("sc").args(["stop", SERVICE_NAME]).status();
-    match Command::new("sc").args(["delete", SERVICE_NAME]).status() {
-        Ok(s) if s.success() => format!("Removed Windows Service '{SERVICE_NAME}'."),
-        Ok(s) => format!("sc.exe delete exited with {s}."),
-        Err(e) => format!("failed to run sc.exe: {e}"),
-    }
-}
-
-fn install_task(exe_path: &str) -> String {
-    if exe_path.trim().is_empty() || !Path::new(exe_path).exists() {
-        return "Task install aborted: fypos-daemon.exe path does not exist.".to_string();
-    }
-    let args = build_schtasks_create_args(exe_path);
-    match Command::new("schtasks").args(&args).status() {
-        Ok(s) if s.success() => format!("Installed elevated logon task '{TASK_NAME}'."),
-        Ok(s) => format!("schtasks /Create exited with {s}."),
-        Err(e) => format!("failed to run schtasks: {e}"),
-    }
-}
-
-fn uninstall_task() -> String {
-    match Command::new("schtasks")
-        .args(["/Delete", "/TN", TASK_NAME, "/F"])
-        .status()
-    {
-        Ok(s) if s.success() => format!("Removed scheduled task '{TASK_NAME}'."),
-        Ok(s) => format!("schtasks /Delete exited with {s}."),
-        Err(e) => format!("failed to run schtasks: {e}"),
+/// Map daemon-reported allowed-program file status to an optional `(badge_label, tooltip)`.
+fn allowed_program_warning(
+    status: Option<AllowedProgramFileStatus>,
+) -> Option<(&'static str, &'static str)> {
+    match status {
+        Some(AllowedProgramFileStatus::Missing) => Some((
+            "Missing",
+            "This file was not found on disk when last checked by fypos-daemon.",
+        )),
+        Some(AllowedProgramFileStatus::Changed) => Some((
+            "Changed",
+            "This file's SHA-256 no longer matches the allowed hash. FYPOS will freeze it if it touches a decoy.",
+        )),
+        Some(AllowedProgramFileStatus::Ok | AllowedProgramFileStatus::Unknown) | None => None,
     }
 }
 
@@ -514,24 +999,84 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sc_create_splits_binpath_and_quotes_spaces() {
-        let args = build_sc_create_args(r"C:\Program Files\FYPOS\fypos-daemon.exe");
-        assert_eq!(args[0], "create");
-        assert_eq!(args[1], "FYPOS");
-        assert_eq!(args[2], "binPath=");
-        assert_eq!(args[3], r#""C:\Program Files\FYPOS\fypos-daemon.exe""#);
-        assert_eq!(args[4], "start=");
-        assert_eq!(args[5], "auto");
+    fn split_file_and_folder_handles_windows_paths_and_roots() {
+        assert_eq!(
+            split_file_and_folder(r"C:\Users\alice\Downloads\tools\reader.exe"),
+            ("reader.exe", r"C:\Users\alice\Downloads\tools".to_string())
+        );
+        assert_eq!(
+            split_file_and_folder(r"C:\tool.exe"),
+            ("tool.exe", r"C:\".to_string())
+        );
+        assert_eq!(
+            split_file_and_folder("plain.exe"),
+            ("plain.exe", String::new())
+        );
     }
 
     #[test]
-    fn schtasks_create_launches_daemon_mode_with_quotes() {
-        let args = build_schtasks_create_args(r"C:\Program Files\FYPOS\fypos-daemon.exe");
-        assert_eq!(args[7], "/TR");
+    fn middle_truncate_preserves_head_and_tail_on_unicode_boundaries() {
+        let short = r"C:\Tools";
+        assert_eq!(middle_truncate(short, 20), short);
+
+        let long = r"C:\Users\alice\Very\Long\Nested\Folder\Structure\For\Testing\bin";
+        let truncated = middle_truncate(long, 32);
+        assert_eq!(truncated.chars().count(), 32);
+        assert!(truncated.starts_with(r"C:\Users\alice"));
+        assert!(truncated.contains('…'));
+        assert!(truncated.ends_with(r"Testing\bin"));
+
+        let unicode = "C:\\Üser\\αβγδεζηθ\\folder\\sub\\end";
+        let u_trunc = middle_truncate(unicode, 16);
+        assert_eq!(u_trunc.chars().count(), 16);
+        assert!(u_trunc.contains('…'));
+    }
+
+    #[test]
+    fn remove_allowed_dialog_copy_uses_actual_filename() {
+        let (title, body) = remove_allowed_dialog_copy(r"C:\Users\alice\Downloads\looper.exe");
+        assert_eq!(title, "Remove looper.exe?");
+        assert_eq!(body, "FYPOS will freeze it again if it opens a decoy.");
+    }
+
+    #[test]
+    fn allowed_program_warning_mapping_never_shows_ok_or_unknown() {
+        assert_eq!(allowed_program_warning(None), None);
         assert_eq!(
-            args[8],
-            r#""C:\Program Files\FYPOS\fypos-daemon.exe" --daemon"#
+            allowed_program_warning(Some(AllowedProgramFileStatus::Ok)),
+            None
         );
+        assert_eq!(
+            allowed_program_warning(Some(AllowedProgramFileStatus::Unknown)),
+            None
+        );
+        assert_eq!(
+            allowed_program_warning(Some(AllowedProgramFileStatus::Missing)).map(|(l, _)| l),
+            Some("Missing")
+        );
+        assert_eq!(
+            allowed_program_warning(Some(AllowedProgramFileStatus::Changed)).map(|(l, _)| l),
+            Some("Changed")
+        );
+    }
+
+    #[test]
+    fn classify_admin_error_handles_uac_cancel_and_exit_code() {
+        let cancel = classify_admin_error(
+            "install",
+            "UAC prompt was cancelled. Administrator permission is required.",
+        );
+        assert_eq!(cancel.kind, crate::theme::NoticeKind::Error);
+        assert_eq!(
+            cancel.message,
+            "Couldn't install: administrator permission was not given."
+        );
+        assert!(cancel.details.unwrap().contains("UAC prompt was cancelled"));
+
+        let exit = classify_admin_error("uninstall", "elevated helper exited with code 5");
+        assert_eq!(exit.kind, crate::theme::NoticeKind::Error);
+        assert_eq!(exit.message, "Couldn't uninstall.");
+        assert!(exit.details.unwrap().contains("code 5"));
     }
 
     #[test]

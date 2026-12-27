@@ -1,10 +1,16 @@
 use fypos_core::{
-    assess_suspicious_entry, classify_protection_state, diff_baselines, extract_executable_path,
-    format_unix_local, list_startup_backups, now_utc_iso8601, parse_utc_iso8601,
-    restore_startup_backup, save_startup_backup, sha256_hex, unresolved_frozen_incidents,
-    verify_authenticode, Config, DaemonStatus, DecoyManager, DecoyManifest, DecoySpec, EventAction,
-    EventRecord, LogStore, PathContext, PlantFileOutcome, ProtectionState, RemoveOutcome,
-    StartupBaseline, StartupDiff, StartupEntry, StartupSource, VerifyOutcome, WhitelistSpec,
+    assess_suspicious_entry, build_icacls_reset_args, build_icacls_root_acl_args,
+    build_takeown_args, can_always_allow_event, check_windows_cmdline_len,
+    classify_protection_state, collapse_duplicate_events, diff_baselines,
+    event_display_program_label, extract_executable_path, format_unix_local, is_unidentified_event,
+    join_windows_args, list_startup_backups, now_utc_iso8601, parse_lnk_shortcut,
+    parse_utc_iso8601, quarantine_meta_path, quote_windows_arg, restore_startup_backup,
+    save_startup_backup, sha256_hex, unresolved_frozen_event_indices, unresolved_frozen_incidents,
+    verify_authenticode, Config, DaemonStatus, DecoyCommand, DecoyCommandEnvelope,
+    DecoyEntryStatus, DecoyManager, DecoyManifest, DecoySpec, DecoyStatusSnapshot, EventAction,
+    EventRecord, LogStore, PathContext, PlantFileOutcome, ProtectionState, QuarantineMetadata,
+    RemoveOutcome, StartupBaseline, StartupDiff, StartupEntry, StartupSource, VerifyOutcome,
+    WhitelistSpec, MAX_WINDOWS_CMDLINE_CHARS,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -334,6 +340,9 @@ fn startup_scanner_diff_and_suspicious_heuristics() {
         sha256: Some("aaaa".to_string()),
         signature_valid: Some(true),
         signer: Some("Microsoft Windows".to_string()),
+        target_path: None,
+        arguments: None,
+        trusted: false,
     };
 
     let unchanged = StartupEntry {
@@ -344,6 +353,9 @@ fn startup_scanner_diff_and_suspicious_heuristics() {
         sha256: Some("bbbb".to_string()),
         signature_valid: Some(true),
         signer: Some("Microsoft Corporation".to_string()),
+        target_path: None,
+        arguments: None,
+        trusted: false,
     };
 
     let removed_entry = StartupEntry {
@@ -354,6 +366,9 @@ fn startup_scanner_diff_and_suspicious_heuristics() {
         sha256: None,
         signature_valid: None,
         signer: None,
+        target_path: None,
+        arguments: None,
+        trusted: false,
     };
 
     let suspicious_temp = StartupEntry {
@@ -364,6 +379,9 @@ fn startup_scanner_diff_and_suspicious_heuristics() {
         sha256: Some("cccc".to_string()),
         signature_valid: Some(false),
         signer: None,
+        target_path: None,
+        arguments: None,
+        trusted: false,
     };
 
     let suspicious_ps = StartupEntry {
@@ -374,6 +392,9 @@ fn startup_scanner_diff_and_suspicious_heuristics() {
         sha256: None,
         signature_valid: Some(true),
         signer: Some("Microsoft Windows".to_string()),
+        target_path: None,
+        arguments: None,
+        trusted: false,
     };
 
     let suspicious_wscript = StartupEntry {
@@ -384,6 +405,9 @@ fn startup_scanner_diff_and_suspicious_heuristics() {
         sha256: None,
         signature_valid: Some(true),
         signer: Some("Microsoft Windows".to_string()),
+        target_path: None,
+        arguments: None,
+        trusted: false,
     };
 
     let suspicious_cmd = StartupEntry {
@@ -394,6 +418,9 @@ fn startup_scanner_diff_and_suspicious_heuristics() {
         sha256: None,
         signature_valid: Some(true),
         signer: Some("Microsoft Windows".to_string()),
+        target_path: None,
+        arguments: None,
+        trusted: false,
     };
 
     let suspicious_mshta = StartupEntry {
@@ -404,6 +431,9 @@ fn startup_scanner_diff_and_suspicious_heuristics() {
         sha256: None,
         signature_valid: Some(true),
         signer: Some("Microsoft Windows".to_string()),
+        target_path: None,
+        arguments: None,
+        trusted: false,
     };
 
     let baseline = StartupBaseline {
@@ -485,6 +515,7 @@ fn classifies_all_protection_states() {
         etw_running: true,
         armed_decoys: 5,
         error: None,
+        allowed_program_statuses: Default::default(),
     };
 
     assert_eq!(
@@ -559,6 +590,9 @@ fn startup_backup_save_list_and_restore_folder_file() {
         sha256: None,
         signature_valid: Some(false),
         signer: None,
+        target_path: None,
+        arguments: None,
+        trusted: false,
     };
 
     let backup = save_startup_backup(&entry, &backup_dir).unwrap();
@@ -578,6 +612,202 @@ fn startup_backup_save_list_and_restore_folder_file() {
     restore_startup_backup(&backup, &backup_dir).unwrap();
     assert_eq!(fs::read(&startup_file).unwrap(), b"SHORTCUT_BYTES");
     assert!(list_startup_backups(&backup_dir).is_empty());
+}
+
+#[test]
+fn first_baseline_flags_suspicious_entries_until_explicitly_trusted() {
+    let mut env = std::collections::BTreeMap::new();
+    env.insert(
+        "LOCALAPPDATA".to_string(),
+        r"C:\Users\Alice\AppData\Local".to_string(),
+    );
+    let ctx = PathContext::with_env(env);
+
+    let suspicious = StartupEntry {
+        source: StartupSource::RegistryHkcuRun,
+        name: "AlreadyHere".to_string(),
+        command: r"%LOCALAPPDATA%\Temp\agent.exe --silent".to_string(),
+        executable_path: Some(r"C:\Users\Alice\AppData\Local\Temp\agent.exe".to_string()),
+        sha256: Some("dead".to_string()),
+        signature_valid: Some(false),
+        signer: None,
+        target_path: None,
+        arguments: None,
+        trusted: false,
+    };
+    let clean = StartupEntry {
+        source: StartupSource::RegistryHklmRun,
+        name: "SecurityHealth".to_string(),
+        command: r"C:\Windows\System32\SecurityHealthSystray.exe".to_string(),
+        executable_path: Some(r"C:\Windows\System32\SecurityHealthSystray.exe".to_string()),
+        sha256: Some("beef".to_string()),
+        signature_valid: Some(true),
+        signer: Some("Microsoft Windows".to_string()),
+        target_path: None,
+        arguments: None,
+        trusted: false,
+    };
+
+    // First baseline scan diffs baseline against itself: added is empty, suspicious is NOT!
+    let base = StartupBaseline {
+        captured_at: "2026-12-27T08:00:00Z".to_string(),
+        entries: vec![suspicious.clone(), clean.clone()],
+    };
+    let first_diff = diff_baselines(&base, &base, &ctx);
+    assert!(first_diff.added.is_empty());
+    assert_eq!(first_diff.suspicious.len(), 1);
+    assert_eq!(first_diff.suspicious[0].entry.name, "AlreadyHere");
+
+    // Explicitly trusting the exact entry clears it while unchanged.
+    let mut trusted_base = base.clone();
+    trusted_base.entries[0].trusted = true;
+    let after_trust = diff_baselines(&trusted_base, &base, &ctx);
+    assert!(after_trust.suspicious.is_empty());
+
+    // Changing the command or hash re-flags it even if previously trusted.
+    let mut modified_curr = base;
+    modified_curr.entries[0].sha256 = Some("cafe".to_string());
+    let after_modify = diff_baselines(&trusted_base, &modified_curr, &ctx);
+    assert_eq!(after_modify.suspicious.len(), 1);
+}
+
+#[test]
+fn resolve_toast_icon_png_finds_dev_asset() {
+    let icon = fypos_core::resolve_toast_icon_png();
+    assert!(icon.is_some(), "expected dev toast PNG to be discoverable");
+    let p = icon.unwrap();
+    assert!(p.exists());
+    assert_eq!(p.extension().and_then(|e| e.to_str()), Some("png"));
+    assert!(!p.to_string_lossy().starts_with(r"\\?\"));
+}
+
+#[test]
+fn signed_appdata_is_not_flagged_while_temp_downloads_and_scripts_are() {
+    let mut env = std::collections::BTreeMap::new();
+    env.insert(
+        "APPDATA".to_string(),
+        r"C:\Users\Alice\AppData\Roaming".to_string(),
+    );
+    env.insert(
+        "LOCALAPPDATA".to_string(),
+        r"C:\Users\Alice\AppData\Local".to_string(),
+    );
+    let ctx = PathContext::with_env(env);
+
+    // Validly signed program in %APPDATA% -> NOT flagged.
+    let signed_appdata = StartupEntry {
+        source: StartupSource::RegistryHkcuRun,
+        name: "SignedApp".to_string(),
+        command: r"C:\Users\Alice\AppData\Roaming\LegitApp\app.exe --tray".to_string(),
+        executable_path: Some(r"C:\Users\Alice\AppData\Roaming\LegitApp\app.exe".to_string()),
+        sha256: Some("1234".to_string()),
+        signature_valid: Some(true),
+        signer: Some("Legit Inc".to_string()),
+        target_path: None,
+        arguments: None,
+        trusted: false,
+    };
+    assert!(assess_suspicious_entry(&signed_appdata, &ctx).is_empty());
+
+    // Unsigned program in %APPDATA% -> still flagged.
+    let unsigned_appdata = StartupEntry {
+        signature_valid: Some(false),
+        signer: None,
+        ..signed_appdata.clone()
+    };
+    let reasons = assess_suspicious_entry(&unsigned_appdata, &ctx);
+    assert!(reasons.iter().any(|r| r.contains("%APPDATA%")));
+
+    // Signed program in %LOCALAPPDATA%\Temp -> still flagged.
+    let signed_temp = StartupEntry {
+        command: r"C:\Users\Alice\AppData\Local\Temp\tool.exe".to_string(),
+        executable_path: Some(r"C:\Users\Alice\AppData\Local\Temp\tool.exe".to_string()),
+        ..signed_appdata.clone()
+    };
+    assert!(assess_suspicious_entry(&signed_temp, &ctx)
+        .iter()
+        .any(|r| r.contains("Temp")));
+
+    // Signed program in Downloads -> still flagged.
+    let signed_dl = StartupEntry {
+        command: r"C:\Users\Alice\Downloads\setup.exe".to_string(),
+        executable_path: Some(r"C:\Users\Alice\Downloads\setup.exe".to_string()),
+        ..signed_appdata
+    };
+    assert!(assess_suspicious_entry(&signed_dl, &ctx)
+        .iter()
+        .any(|r| r.contains("Downloads")));
+}
+
+#[test]
+fn parse_lnk_shortcut_extracts_target_and_arguments_and_reflags_changes() {
+    let mut buf = vec![0u8; 0x4C];
+    buf[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
+    buf[4..20].copy_from_slice(&[
+        0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x46,
+    ]);
+    // HasLinkInfo (0x02) | HasArguments (0x20) | IsUnicode (0x80)
+    buf[0x14..0x18].copy_from_slice(&(0x02u32 | 0x20u32 | 0x80u32).to_le_bytes());
+
+    let target_bytes = b"C:\\Windows\\System32\\powershell.exe\0";
+    let mut info = vec![0u8; 0x1C];
+    let info_size = (0x1C + target_bytes.len() + 1) as u32;
+    info[0..4].copy_from_slice(&info_size.to_le_bytes());
+    info[4..8].copy_from_slice(&0x1Cu32.to_le_bytes());
+    info[8..12].copy_from_slice(&0x01u32.to_le_bytes());
+    info[0x10..0x14].copy_from_slice(&0x1Cu32.to_le_bytes());
+    info[0x18..0x1C].copy_from_slice(&(0x1Cu32 + target_bytes.len() as u32).to_le_bytes());
+    info.extend_from_slice(target_bytes);
+    info.push(0);
+    buf.extend_from_slice(&info);
+
+    let args_str = "-enc ZQBjAGgAbwA=";
+    let args_u16: Vec<u16> = args_str.encode_utf16().collect();
+    buf.extend_from_slice(&(args_u16.len() as u16).to_le_bytes());
+    for u in args_u16 {
+        buf.extend_from_slice(&u.to_le_bytes());
+    }
+
+    let parsed = parse_lnk_shortcut(&buf).expect("should parse synthetic .lnk");
+    assert_eq!(
+        parsed.target_path.as_deref(),
+        Some(r"C:\Windows\System32\powershell.exe")
+    );
+    assert_eq!(parsed.arguments.as_deref(), Some("-enc ZQBjAGgAbwA="));
+
+    let ctx = PathContext::with_env(std::collections::BTreeMap::<String, String>::new());
+    let base_entry = StartupEntry {
+        source: StartupSource::StartupFolderUser,
+        name: "MyLink.lnk".to_string(),
+        command: r"C:\Startup\MyLink.lnk".to_string(),
+        executable_path: Some(r"C:\Tools\good.exe".to_string()),
+        sha256: Some("aaaa".to_string()),
+        signature_valid: Some(true),
+        signer: Some("Good Corp".to_string()),
+        target_path: Some(r"C:\Tools\good.exe".to_string()),
+        arguments: Some("--safe".to_string()),
+        trusted: true,
+    };
+    let mut changed_args = base_entry.clone();
+    changed_args.executable_path = parsed.target_path.clone();
+    changed_args.target_path = parsed.target_path;
+    changed_args.arguments = parsed.arguments;
+    let base = StartupBaseline {
+        captured_at: "2026-12-27T08:00:00Z".to_string(),
+        entries: vec![base_entry],
+    };
+    let curr = StartupBaseline {
+        captured_at: "2026-12-27T09:00:00Z".to_string(),
+        entries: vec![changed_args],
+    };
+    let diff = diff_baselines(&base, &curr, &ctx);
+    assert_eq!(diff.modified.len(), 1);
+    assert_eq!(diff.suspicious.len(), 1);
+    assert!(diff.suspicious[0]
+        .reasons
+        .iter()
+        .any(|r| r.contains("PowerShell")));
 }
 
 #[test]
@@ -620,4 +850,214 @@ fn unresolved_incidents_and_local_time_formatting() {
         "2026-12-25 17:28:00"
     );
     assert_eq!(format_unix_local(secs, -8 * 3600), "2026-12-25 03:58:00");
+}
+
+#[test]
+fn icacls_owner_reset_args_cmdline_limits_and_quarantine_meta() {
+    let root = std::path::Path::new(r"C:\ProgramData\FYPOS");
+    let child_file = std::path::Path::new(r"C:\ProgramData\FYPOS\config.toml");
+
+    // takeown assigns Administrators (/A) without /R (never follows junctions/symlinks).
+    let takeown = build_takeown_args(root);
+    assert_eq!(takeown, vec!["/F", r"C:\ProgramData\FYPOS", "/A"]);
+    assert!(!takeown.iter().any(|a| a.eq_ignore_ascii_case("/R")));
+
+    // Root ACL uses /inheritance:r and no /T or /C.
+    let root_acl = build_icacls_root_acl_args(root);
+    assert_eq!(root_acl[0], r"C:\ProgramData\FYPOS");
+    assert!(root_acl.contains(&"/inheritance:r".to_string()));
+    assert!(root_acl.contains(&"*S-1-5-18:(OI)(CI)F".to_string()));
+    assert!(root_acl.contains(&"*S-1-5-32-544:(OI)(CI)F".to_string()));
+    assert!(root_acl.contains(&"*S-1-5-32-545:(OI)(CI)RX".to_string()));
+    assert!(!root_acl.iter().any(|a| a.eq_ignore_ascii_case("/T")));
+    assert!(!root_acl.iter().any(|a| a.eq_ignore_ascii_case("/C")));
+    assert!(!root_acl.iter().any(|a| a.contains("S-1-3-0")));
+
+    // Child files/folders only get /reset (no explicit (OI)(CI) grants on files).
+    let reset = build_icacls_reset_args(child_file);
+    assert_eq!(reset, vec![r"C:\ProgramData\FYPOS\config.toml", "/reset"]);
+    assert!(!reset
+        .iter()
+        .any(|a| a.contains("(OI)") || a.contains("(CI)")));
+
+    assert_eq!(quote_windows_arg("simple"), "simple");
+    assert_eq!(
+        quote_windows_arg(r"C:\Program Files\FYPOS\fypos-daemon.exe"),
+        r#""C:\Program Files\FYPOS\fypos-daemon.exe""#
+    );
+    assert_eq!(
+        join_windows_args(&[
+            "--restore-quarantine",
+            "a b.quarantined",
+            r"C:\dir with space\"
+        ]),
+        r#"--restore-quarantine "a b.quarantined" "C:\dir with space\\""#
+    );
+
+    // Command-line length guard rejects payloads exceeding MAX_WINDOWS_CMDLINE_CHARS.
+    let exe = std::path::Path::new(r"C:\Program Files\FYPOS\fypos-daemon.exe");
+    assert!(check_windows_cmdline_len(exe, &["--save-config-hex", "aabb"]).is_ok());
+    let huge = "a".repeat(MAX_WINDOWS_CMDLINE_CHARS + 1);
+    assert!(check_windows_cmdline_len(exe, &["--save-config-hex", &huge]).is_err());
+
+    // Quarantine metadata sidecar round-trip.
+    let temp = TempDir::new().unwrap();
+    let qpath = temp.path().join("abc_bad.exe.quarantined");
+    let mpath = quarantine_meta_path(&qpath);
+    assert!(mpath
+        .to_string_lossy()
+        .ends_with("abc_bad.exe.quarantined.meta.json"));
+    let meta = QuarantineMetadata {
+        original_path: r"C:\Temp\bad.exe".to_string(),
+        sha256: Some("aa".repeat(32)),
+        quarantined_at: "2026-12-26T05:30:00Z".to_string(),
+        pid: 1234,
+        decoy_touched: "home-passwords".to_string(),
+    };
+    meta.save(&mpath).unwrap();
+    assert_eq!(QuarantineMetadata::load(&mpath).unwrap(), meta);
+}
+
+#[test]
+fn unidentified_events_label_dedup_and_always_allow_gate() {
+    let valid_hash = "ab".repeat(32);
+    let unknown_1 = EventRecord {
+        timestamp: "2026-12-26T05:00:10Z".to_string(),
+        file_path: "".to_string(),
+        sha256: None,
+        parent_process: None,
+        command_line: None,
+        decoy_touched: "home-passwords".to_string(),
+        action: EventAction::Logged,
+        pid: 4321,
+        process_start_time: Some(500),
+        process_name: "".to_string(),
+    };
+    let unknown_2 = EventRecord {
+        timestamp: "2026-12-26T05:00:05Z".to_string(),
+        ..unknown_1.clone()
+    };
+    let unknown_zero = EventRecord {
+        pid: 0,
+        process_name: "unknown".to_string(),
+        file_path: "unknown".to_string(),
+        ..unknown_1.clone()
+    };
+    let identified_no_hash = EventRecord {
+        timestamp: "2026-12-26T05:00:04Z".to_string(),
+        file_path: r"C:\Temp\reader.exe".to_string(),
+        sha256: None,
+        parent_process: None,
+        command_line: None,
+        decoy_touched: "home-passwords".to_string(),
+        action: EventAction::Frozen,
+        pid: 9001,
+        process_start_time: Some(900),
+        process_name: "reader.exe".to_string(),
+    };
+    let identified_with_hash = EventRecord {
+        sha256: Some(valid_hash),
+        ..identified_no_hash.clone()
+    };
+
+    assert!(is_unidentified_event(&unknown_1));
+    assert!(is_unidentified_event(&unknown_zero));
+    assert!(!is_unidentified_event(&identified_no_hash));
+    assert_eq!(
+        event_display_program_label(&unknown_1),
+        "Unknown program (PID 4321)"
+    );
+    assert_eq!(
+        event_display_program_label(&unknown_zero),
+        "Unknown program"
+    );
+    assert_eq!(
+        event_display_program_label(&identified_with_hash),
+        "reader.exe"
+    );
+
+    // Always allow requires BOTH concrete absolute path AND valid 64-char hex SHA-256.
+    assert!(!can_always_allow_event(&unknown_1));
+    assert!(!can_always_allow_event(&identified_no_hash));
+    assert!(can_always_allow_event(&identified_with_hash));
+
+    // Repeated unidentified entries collapse into one row with repeat_count = 2.
+    let collapsed =
+        collapse_duplicate_events(&[unknown_1, identified_with_hash, unknown_2, unknown_zero]);
+    assert_eq!(collapsed.len(), 3);
+    assert_eq!(collapsed[0].repeat_count, 2);
+    assert_eq!(collapsed[0].event.timestamp, "2026-12-26T05:00:10Z");
+    assert_eq!(collapsed[1].repeat_count, 1);
+    assert_eq!(collapsed[1].event.process_name, "reader.exe");
+    assert_eq!(collapsed[2].repeat_count, 1);
+    assert_eq!(collapsed[2].event.pid, 0);
+}
+
+#[test]
+fn unresolved_frozen_indices_only_returns_latest_after_allow_once() {
+    let make = |ts: &str, action: EventAction| EventRecord {
+        timestamp: ts.to_string(),
+        file_path: r"C:\Temp\reader.exe".to_string(),
+        sha256: Some("aa".repeat(32)),
+        parent_process: None,
+        command_line: None,
+        decoy_touched: "home-passwords".to_string(),
+        action,
+        pid: 4242,
+        process_start_time: Some(12345),
+        process_name: "reader.exe".to_string(),
+    };
+
+    // Frozen -> Allow once (Resumed) -> Frozen again: ONLY index 2 must be active.
+    let events = vec![
+        make("2026-12-26T06:00:01Z", EventAction::Frozen),
+        make("2026-12-26T06:00:10Z", EventAction::Resumed),
+        make("2026-12-26T06:00:20Z", EventAction::Frozen),
+    ];
+    let indices = unresolved_frozen_event_indices(&events);
+    assert_eq!(indices, vec![2]);
+}
+
+#[test]
+fn decoy_status_snapshot_and_command_round_trip() {
+    let temp = TempDir::new().unwrap();
+    let status_path = temp.path().join("decoy_status.json");
+    let mut entries = std::collections::BTreeMap::new();
+    entries.insert(
+        "home-passwords".to_string(),
+        DecoyEntryStatus {
+            decoy_id: "home-passwords".to_string(),
+            verified: 1,
+            modified: 0,
+            missing: 0,
+            verified_at: "2026-12-26T06:00:00Z".to_string(),
+        },
+    );
+    let snap = DecoyStatusSnapshot {
+        updated_at: "2026-12-26T06:00:00Z".to_string(),
+        entries,
+        existing_untracked_paths: vec![r"c:\users\alice\password list.txt".to_string()],
+    };
+    snap.save(&status_path).unwrap();
+    assert_eq!(DecoyStatusSnapshot::load(&status_path).unwrap(), snap);
+
+    let sc_path = temp.path().join("self_check_status.json");
+    let sc = fypos_core::SelfCheckStatus {
+        passed: true,
+        completed_at: "2026-12-26T06:05:00Z".to_string(),
+        summary: "6 passed, 0 failed".to_string(),
+    };
+    sc.save(&sc_path).unwrap();
+    assert_eq!(fypos_core::SelfCheckStatus::load(&sc_path).unwrap(), sc);
+
+    let env = DecoyCommandEnvelope {
+        id: "cmd-1".to_string(),
+        command: DecoyCommand::Plant {
+            decoy_id: "home-passwords".to_string(),
+        },
+        custom_decoy_paths: Default::default(),
+    };
+    let json = serde_json::to_vec(&env).unwrap();
+    let back: DecoyCommandEnvelope = serde_json::from_slice(&json).unwrap();
+    assert_eq!(back, env);
 }

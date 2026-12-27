@@ -745,6 +745,90 @@ pub struct DetectedDecoy {
     pub resolved_files: Vec<ResolvedDecoyFile>,
 }
 
+/// Per-decoy verification counts produced exclusively by `fypos-daemon`
+/// (so `fypos-ui` never opens or hashes decoy files).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecoyEntryStatus {
+    pub decoy_id: String,
+    pub verified: usize,
+    pub modified: usize,
+    pub missing: usize,
+    pub verified_at: String,
+}
+
+/// Verification snapshot written by `fypos-daemon` to `C:\ProgramData\FYPOS\decoy_status.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecoyStatusSnapshot {
+    pub updated_at: String,
+    pub entries: BTreeMap<String, DecoyEntryStatus>,
+    /// Lowercase normalized paths of candidate decoy files that already exist as real user files
+    /// (checked by `fypos-daemon` so `fypos-ui` never calls `exists()` on decoy paths).
+    #[serde(default)]
+    pub existing_untracked_paths: Vec<String>,
+}
+
+impl DecoyStatusSnapshot {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("failed to read decoy status {}", path.display()))?;
+        serde_json::from_str(&raw)
+            .with_context(|| format!("failed to parse decoy status {}", path.display()))
+    }
+
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).with_context(|| {
+                    format!("failed to create decoy status dir {}", parent.display())
+                })?;
+            }
+        }
+        let raw = serde_json::to_string_pretty(self).context("failed to serialize decoy status")?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, &raw)
+            .with_context(|| format!("failed to write temp decoy status {}", tmp.display()))?;
+        if fs::rename(&tmp, path).is_err() {
+            fs::write(path, &raw)
+                .with_context(|| format!("failed to write decoy status {}", path.display()))?;
+            let _ = fs::remove_file(&tmp);
+        }
+        Ok(())
+    }
+}
+
+/// Decoy management command executed exclusively inside `fypos-daemon` (never by `fypos-ui`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum DecoyCommand {
+    Plant { decoy_id: String },
+    ArmRecommended { decoy_ids: Vec<String> },
+    Remove { decoy_id: String, force: bool },
+    RemoveAll { decoy_ids: Vec<String> },
+    VerifyAll,
+}
+
+/// Command envelope queued under `C:\ProgramData\FYPOS\decoy_commands\`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecoyCommandEnvelope {
+    pub id: String,
+    pub command: DecoyCommand,
+    #[serde(default)]
+    pub custom_decoy_paths: BTreeMap<String, String>,
+}
+
+/// Result written by `fypos-daemon` after executing a queued [`DecoyCommandEnvelope`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecoyCommandResult {
+    pub id: String,
+    pub ok: bool,
+    pub message: String,
+}
+
 /// Persistent record of a decoy file planted by FYPOS.
 ///
 /// Used so `plant_decoy`, `verify_decoy`, and `remove_decoy` NEVER overwrite
@@ -787,8 +871,15 @@ impl DecoyManifest {
         }
         let raw =
             serde_json::to_string_pretty(self).context("failed to serialize decoy manifest")?;
-        fs::write(path, raw)
-            .with_context(|| format!("failed to write decoy manifest {}", path.display()))
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, &raw)
+            .with_context(|| format!("failed to write temp decoy manifest {}", tmp.display()))?;
+        if fs::rename(&tmp, path).is_err() {
+            fs::write(path, &raw)
+                .with_context(|| format!("failed to write decoy manifest {}", path.display()))?;
+            let _ = fs::remove_file(&tmp);
+        }
+        Ok(())
     }
 
     fn key_for(path: &Path) -> String {

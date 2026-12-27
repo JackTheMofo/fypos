@@ -63,8 +63,8 @@ impl Notifier {
             return;
         }
         if let Err(err) = show_windows_toast(title, body) {
-            // Notifications are best-effort (e.g. Session 0 services cannot show interactive UI).
-            tracing::debug!(%err, title, "failed to display Windows toast notification");
+            tracing::warn!(%err, title, "failed to display Windows toast notification");
+            eprintln!("[FYPOS WARN] Failed to display Windows toast notification ({title}): {err}");
         }
     }
 }
@@ -93,11 +93,28 @@ fn escape_xml(input: &str) -> String {
     out
 }
 
+/// Ensure `HKCU\Software\Classes\AppUserModelId\FYPOS` is registered with a PNG `IconUri`
+/// (works for both installed builds and dev runs).
+pub fn ensure_toast_app_id_registered() {
+    static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| {
+        let icon = fypos_core::resolve_toast_icon_png();
+        if let Err(err) =
+            fypos_core::register_app_user_model_id(TOAST_APP_ID, "FYPOS", icon.as_deref())
+        {
+            tracing::warn!(%err, app_id = TOAST_APP_ID, "could not register AppUserModelId for toast notifications");
+            eprintln!("[FYPOS WARN] Could not register AppUserModelId '{TOAST_APP_ID}': {err}");
+        }
+    });
+}
+
 #[cfg(windows)]
 fn show_windows_toast(title: &str, body: &str) -> windows::core::Result<()> {
     use windows::core::HSTRING;
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+
+    ensure_toast_app_id_registered();
 
     let xml = XmlDocument::new()?;
     xml.LoadXml(&HSTRING::from(build_toast_xml(title, body)))?;

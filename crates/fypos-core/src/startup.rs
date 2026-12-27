@@ -241,6 +241,15 @@ pub struct StartupEntry {
     pub signature_valid: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signer: Option<String>,
+    /// Resolved target path when this entry is a `.lnk` shortcut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_path: Option<String>,
+    /// Arguments stored inside a `.lnk` shortcut (or parsed from the entry).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<String>,
+    /// Explicitly trusted by the user in the Startup tab.
+    #[serde(default)]
+    pub trusted: bool,
 }
 
 impl StartupEntry {
@@ -329,7 +338,15 @@ fn write_json_pretty<T: Serialize>(path: &Path, value: &T, label: &str) -> Resul
     }
     let raw = serde_json::to_string_pretty(value)
         .with_context(|| format!("failed to serialize {label}"))?;
-    fs::write(path, raw).with_context(|| format!("failed to write {label}: {}", path.display()))
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, &raw)
+        .with_context(|| format!("failed to write temp {label}: {}", tmp.display()))?;
+    if fs::rename(&tmp, path).is_err() {
+        fs::write(path, &raw)
+            .with_context(|| format!("failed to write {label}: {}", path.display()))?;
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -365,7 +382,16 @@ pub fn diff_baselines(
                 added.push((*entry).clone());
             }
             Some(old) => {
-                if old.command != entry.command || old.sha256 != entry.sha256 {
+                let changed = old.command != entry.command
+                    || old.sha256 != entry.sha256
+                    || old.target_path != entry.target_path
+                    || old.arguments != entry.arguments;
+                if changed {
+                    modified.push(((*old).clone(), (*entry).clone()));
+                }
+                // Run suspicious checks on EVERY entry (including the first baseline).
+                // An unchanged entry is skipped only if the user explicitly trusted it.
+                if changed || !old.trusted {
                     let reasons = assess_suspicious_entry(entry, ctx);
                     if !reasons.is_empty() {
                         suspicious.push(SuspiciousEntry {
@@ -373,7 +399,6 @@ pub fn diff_baselines(
                             reasons,
                         });
                     }
-                    modified.push(((*old).clone(), (*entry).clone()));
                 }
             }
         }
@@ -399,11 +424,22 @@ pub fn diff_baselines(
 pub fn assess_suspicious_entry(entry: &StartupEntry, ctx: &PathContext) -> Vec<String> {
     let mut reasons = Vec::new();
     let expanded_cmd = ctx.expand_env(&entry.command);
-    let cmd_args_lower = expanded_cmd.to_ascii_lowercase();
+    let expanded_args = entry
+        .arguments
+        .as_deref()
+        .map(|a| ctx.expand_env(a))
+        .unwrap_or_default();
+    let combined_cmd = if expanded_args.trim().is_empty() {
+        expanded_cmd.clone()
+    } else {
+        format!("{expanded_cmd} {expanded_args}")
+    };
+    let cmd_args_lower = combined_cmd.to_ascii_lowercase();
     let cmd_lower = cmd_args_lower.replace('/', "\\");
     let exe_expanded = entry
-        .executable_path
+        .target_path
         .as_deref()
+        .or(entry.executable_path.as_deref())
         .map(|p| ctx.expand_env(p))
         .or_else(|| extract_executable_path(&expanded_cmd));
     let exe_lower = exe_expanded
@@ -411,16 +447,23 @@ pub fn assess_suspicious_entry(entry: &StartupEntry, ctx: &PathContext) -> Vec<S
         .map(|p| p.replace('/', "\\").to_ascii_lowercase())
         .unwrap_or_default();
 
-    // 1. Suspicious target paths (%TEMP%, %TMP%, %APPDATA%, %LOCALAPPDATA%\Temp, \Downloads\).
+    let is_validly_signed = entry.signature_valid == Some(true);
+
+    // 1. Suspicious target paths (%TEMP%, %TMP%, %LOCALAPPDATA%\Temp, \Downloads\ always flagged;
+    //    %APPDATA% is NOT flagged alone for validly signed programs).
     let mut bad_roots: Vec<(&str, String)> = Vec::new();
-    for (label, var) in [
-        ("%TEMP%", "TEMP"),
-        ("%TMP%", "TMP"),
-        ("%APPDATA%", "APPDATA"),
-    ] {
+    for (label, var) in [("%TEMP%", "TEMP"), ("%TMP%", "TMP")] {
         if let Some(val) = ctx.get_var(var) {
             bad_roots.push((
                 label,
+                ensure_trailing_slash(&val.replace('/', "\\").to_ascii_lowercase()),
+            ));
+        }
+    }
+    if !is_validly_signed {
+        if let Some(val) = ctx.get_var("APPDATA") {
+            bad_roots.push((
+                "%APPDATA%",
                 ensure_trailing_slash(&val.replace('/', "\\").to_ascii_lowercase()),
             ));
         }
@@ -573,6 +616,199 @@ pub fn scan_system_startup(ctx: &PathContext) -> StartupBaseline {
     }
 }
 
+/// Parsed target information from a Windows `.lnk` (MS-SHLLINK) shortcut file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LnkTarget {
+    pub target_path: Option<String>,
+    pub arguments: Option<String>,
+}
+
+/// Resolve a `.lnk` file on disk into its target path and arguments.
+pub fn resolve_lnk_shortcut(path: &Path) -> Option<LnkTarget> {
+    let bytes = fs::read(path).ok()?;
+    let mut parsed = parse_lnk_shortcut(&bytes)?;
+    if let Some(ref rel) = parsed.target_path {
+        // Resolve relative shortcut targets relative to the `.lnk` directory.
+        let p = Path::new(rel);
+        if !p.is_absolute() {
+            if let Some(parent) = path.parent() {
+                parsed.target_path = Some(parent.join(p).to_string_lossy().to_string());
+            }
+        }
+    }
+    Some(parsed)
+}
+
+/// Pure MS-SHLLINK binary parser extracting target path and arguments from a `.lnk` file.
+pub fn parse_lnk_shortcut(bytes: &[u8]) -> Option<LnkTarget> {
+    // ShellLinkHeader is exactly 0x4C bytes.
+    if bytes.len() < 0x4C {
+        return None;
+    }
+    let header_size = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
+    if header_size != 0x4C {
+        return None;
+    }
+    const CLSID_SHELL_LINK: [u8; 16] = [
+        0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x46,
+    ];
+    if bytes[4..20] != CLSID_SHELL_LINK {
+        return None;
+    }
+
+    let flags = u32::from_le_bytes(bytes[0x14..0x18].try_into().ok()?);
+    const HAS_LINK_TARGET_ID_LIST: u32 = 0x01;
+    const HAS_LINK_INFO: u32 = 0x02;
+    const HAS_NAME: u32 = 0x04;
+    const HAS_RELATIVE_PATH: u32 = 0x08;
+    const HAS_WORKING_DIR: u32 = 0x10;
+    const HAS_ARGUMENTS: u32 = 0x20;
+    const IS_UNICODE: u32 = 0x80;
+
+    let mut pos = 0x4Cusize;
+
+    // 1. Optional LinkTargetIDList.
+    if (flags & HAS_LINK_TARGET_ID_LIST) != 0 {
+        if pos + 2 > bytes.len() {
+            return None;
+        }
+        let id_list_size = u16::from_le_bytes(bytes[pos..pos + 2].try_into().ok()?) as usize;
+        pos = pos.checked_add(2 + id_list_size)?;
+        if pos > bytes.len() {
+            return None;
+        }
+    }
+
+    // 2. Optional LinkInfo (contains LocalBasePath + CommonPathSuffix).
+    let mut target_path: Option<String> = None;
+    if (flags & HAS_LINK_INFO) != 0 {
+        if pos + 4 > bytes.len() {
+            return None;
+        }
+        let info_size = u32::from_le_bytes(bytes[pos..pos + 4].try_into().ok()?) as usize;
+        if info_size < 0x1C || pos + info_size > bytes.len() {
+            return None;
+        }
+        let info = &bytes[pos..pos + info_size];
+        let info_hdr_size = u32::from_le_bytes(info[4..8].try_into().ok()?) as usize;
+        let info_flags = u32::from_le_bytes(info[8..12].try_into().ok()?);
+        const VOLUME_ID_AND_LOCAL_BASE_PATH: u32 = 0x01;
+        if (info_flags & VOLUME_ID_AND_LOCAL_BASE_PATH) != 0 {
+            let mut base = None;
+            let mut suffix = None;
+            if info_hdr_size >= 0x24 && info.len() >= 0x24 {
+                let base_off_u = u32::from_le_bytes(info[0x1C..0x20].try_into().ok()?) as usize;
+                let suf_off_u = u32::from_le_bytes(info[0x20..0x24].try_into().ok()?) as usize;
+                if base_off_u > 0 && base_off_u < info.len() {
+                    base = read_null_utf16(&info[base_off_u..]);
+                }
+                if suf_off_u > 0 && suf_off_u < info.len() {
+                    suffix = read_null_utf16(&info[suf_off_u..]);
+                }
+            }
+            if base.is_none() {
+                let base_off = u32::from_le_bytes(info[0x10..0x14].try_into().ok()?) as usize;
+                let suf_off = u32::from_le_bytes(info[0x18..0x1C].try_into().ok()?) as usize;
+                if base_off > 0 && base_off < info.len() {
+                    base = read_null_ascii(&info[base_off..]);
+                }
+                if suf_off > 0 && suf_off < info.len() {
+                    suffix = read_null_ascii(&info[suf_off..]);
+                }
+            }
+            if let Some(b) = base.filter(|s| !s.is_empty()) {
+                let s = suffix.unwrap_or_default();
+                target_path = Some(if s.is_empty() { b } else { format!("{b}{s}") });
+            }
+        }
+        pos += info_size;
+    }
+
+    // 3. StringData entries (in fixed spec order).
+    let is_unicode = (flags & IS_UNICODE) != 0;
+    let read_string = |cursor: &mut usize| -> Option<String> {
+        if *cursor + 2 > bytes.len() {
+            return None;
+        }
+        let count = u16::from_le_bytes(bytes[*cursor..*cursor + 2].try_into().ok()?) as usize;
+        *cursor += 2;
+        if is_unicode {
+            let byte_len = count.checked_mul(2)?;
+            if *cursor + byte_len > bytes.len() {
+                return None;
+            }
+            let u16s: Vec<u16> = bytes[*cursor..*cursor + byte_len]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            *cursor += byte_len;
+            Some(String::from_utf16_lossy(&u16s))
+        } else {
+            if *cursor + count > bytes.len() {
+                return None;
+            }
+            let s = bytes[*cursor..*cursor + count]
+                .iter()
+                .map(|&b| b as char)
+                .collect();
+            *cursor += count;
+            Some(s)
+        }
+    };
+
+    if (flags & HAS_NAME) != 0 {
+        let _ = read_string(&mut pos);
+    }
+    let mut relative_path = None;
+    if (flags & HAS_RELATIVE_PATH) != 0 {
+        relative_path = read_string(&mut pos);
+    }
+    if (flags & HAS_WORKING_DIR) != 0 {
+        let _ = read_string(&mut pos);
+    }
+    let mut arguments = None;
+    if (flags & HAS_ARGUMENTS) != 0 {
+        arguments = read_string(&mut pos).filter(|s| !s.trim().is_empty());
+    }
+
+    if target_path.is_none() {
+        target_path = relative_path.filter(|s| !s.trim().is_empty());
+    }
+    if target_path.is_none() && arguments.is_none() {
+        return None;
+    }
+
+    Some(LnkTarget {
+        target_path,
+        arguments,
+    })
+}
+
+fn read_null_ascii(slice: &[u8]) -> Option<String> {
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    if end == 0 {
+        return None;
+    }
+    Some(slice[..end].iter().map(|&b| b as char).collect())
+}
+
+fn read_null_utf16(slice: &[u8]) -> Option<String> {
+    let u16s: Vec<u16> = slice
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect();
+    let end = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
+    if end == 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&u16s[..end]))
+}
+
 fn build_entry(
     source: StartupSource,
     name: String,
@@ -580,7 +816,24 @@ fn build_entry(
     ctx: &PathContext,
 ) -> StartupEntry {
     let expanded_cmd = ctx.expand_env(&command);
-    let executable_path = extract_executable_path(&expanded_cmd);
+    let raw_exe = extract_executable_path(&expanded_cmd);
+
+    // Resolve `.lnk` shortcuts so signature, hash, path, and arguments reflect the real target.
+    let (executable_path, target_path, arguments) = if let Some(ref exe) = raw_exe {
+        if exe.to_ascii_lowercase().ends_with(".lnk") {
+            if let Some(lnk) = resolve_lnk_shortcut(Path::new(exe)) {
+                let resolved_exe = lnk.target_path.clone().or_else(|| raw_exe.clone());
+                (resolved_exe, lnk.target_path, lnk.arguments)
+            } else {
+                (raw_exe, None, None)
+            }
+        } else {
+            (raw_exe, None, None)
+        }
+    } else {
+        (None, None, None)
+    };
+
     let (sha256, signature_valid, signer) = if let Some(ref exe) = executable_path {
         let p = Path::new(exe);
         if p.exists() && p.is_file() {
@@ -602,6 +855,9 @@ fn build_entry(
         sha256,
         signature_valid,
         signer,
+        target_path,
+        arguments,
+        trusted: false,
     }
 }
 

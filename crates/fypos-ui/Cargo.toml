@@ -11,5 +11,7 @@ egui.workspace = true
 fypos-core.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"] }
 rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 tracing.workspace = true

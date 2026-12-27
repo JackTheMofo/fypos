@@ -14,24 +14,698 @@ mod updater;
 
 use anyhow::{Context, Result};
 use fypos_core::config::{
-    resolve_spec_path, CONFIG_PATH, DAEMON_STATUS_PATH, DECOY_MANIFEST_PATH, EVENTS_LOG_PATH,
-    QUARANTINE_DIR,
+    is_current_process_elevated, is_symlink_or_reparse, lock_down_data_dir, resolve_spec_path,
+    CONFIG_PATH, DAEMON_STATUS_PATH, DATA_DIR, DECOY_COMMANDS_DIR, DECOY_MANIFEST_PATH,
+    DECOY_STATUS_PATH, EVENTS_LOG_PATH, QUARANTINE_DIR,
 };
 use fypos_core::{
-    now_utc_iso8601, Config, DaemonStatus, DecoyManifest, EventAction, EventRecord, LogStore,
-    PathContext, WhitelistSpec,
+    can_always_allow_event, is_valid_sha256_hex, looks_like_absolute_windows_path,
+    normalize_exe_path, now_utc_iso8601, quarantine_meta_path, restore_startup_backup,
+    save_startup_backup, sha256_file, sha256_hex, AllowedProgram, AllowedProgramFileStatus,
+    AlwaysAllowRequest, Config, DaemonStatus, DecoyCommand, DecoyCommandEnvelope,
+    DecoyCommandResult, DecoyEntryStatus, DecoyManager, DecoyManifest, DecoySpec,
+    DecoyStatusSnapshot, EventAction, EventRecord, LogStore, PathContext, PlantFileOutcome,
+    QuarantineMetadata, RemoveOutcome, SelfCheckStatus, StartupBackup, StartupBaseline,
+    StartupDiff, StartupEntry, VerifyOutcome, WhitelistSpec, SELF_CHECK_STATUS_PATH,
+    STARTUP_BACKUP_DIR, STARTUP_BASELINE_PATH, STARTUP_DIFF_PATH,
 };
 use std::ffi::OsString;
-use std::fs;
-use std::io::{self, BufRead};
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, Write};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SERVICE_NAME: &str = "FYPOS";
-const RELOAD_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const SINGLE_INSTANCE_MUTEX: &str = "Global\\FYPOS-Daemon-SingleInstance";
+const RELOAD_POLL_INTERVAL: Duration = Duration::from_millis(350);
+const STATUS_WRITE_INTERVAL: Duration = Duration::from_secs(2);
+const DECOY_VERIFY_INTERVAL: Duration = Duration::from_secs(15);
+
+static CONSOLE_SHUTDOWN_FLAG: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+fn install_console_ctrl_handler() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+
+    unsafe extern "system" fn handler(_ctrl_type: u32) -> i32 {
+        CONSOLE_SHUTDOWN_FLAG.store(true, std::sync::atomic::Ordering::SeqCst);
+        1
+    }
+
+    CONSOLE_SHUTDOWN_FLAG.store(false, std::sync::atomic::Ordering::SeqCst);
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(handler), 1);
+    }
+}
+
+#[cfg(not(windows))]
+fn install_console_ctrl_handler() {
+    CONSOLE_SHUTDOWN_FLAG.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Check whether a live `fypos-daemon` currently owns the single-instance mutex.
+#[cfg(windows)]
+fn is_live_daemon_running() -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS};
+
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let wide: Vec<u16> = SINGLE_INSTANCE_MUTEX
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    match unsafe {
+        OpenMutexW(
+            SYNCHRONIZATION_ACCESS_RIGHTS(SYNCHRONIZE),
+            false,
+            PCWSTR(wide.as_ptr()),
+        )
+    } {
+        Ok(h) => {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(windows))]
+fn is_live_daemon_running() -> bool {
+    false
+}
+
+fn validate_decoy_cmd_id(id: &str) -> Result<String> {
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        anyhow::bail!("invalid decoy command id '{id}'");
+    }
+    Ok(id.to_string())
+}
+
+fn spec_with_custom_overrides(
+    base: &DecoySpec,
+    overrides: &std::collections::BTreeMap<String, String>,
+) -> DecoySpec {
+    let mut spec = base.clone();
+    for entry in &mut spec.decoys {
+        if let Some(custom) = overrides.get(&entry.id) {
+            let trimmed = custom.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if entry.files.len() == 1 {
+                entry.files[0].path = trimmed.to_string();
+            } else {
+                for f in &mut entry.files {
+                    if let Some(name) = Path::new(&f.path).file_name() {
+                        f.path = Path::new(trimmed).join(name).to_string_lossy().to_string();
+                    }
+                }
+            }
+        }
+    }
+    spec
+}
+
+/// Verify every tracked decoy inside `fypos-daemon` and persist `decoy_status.json`
+/// (including `existing_untracked_paths` so `fypos-ui` never calls `exists()` on decoy paths).
+fn verify_all_decoys_to_status(
+    manifest: &DecoyManifest,
+    spec: &DecoySpec,
+    path_ctx: &PathContext,
+    status_path: &Path,
+) -> Result<DecoyStatusSnapshot> {
+    let manager = DecoyManager::new(spec.clone());
+    let now = now_utc_iso8601();
+    let mut ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for pf in manifest.files.values() {
+        ids.insert(pf.decoy_id.clone());
+    }
+    let mut entries = std::collections::BTreeMap::new();
+    for id in ids {
+        let report = manager.verify_decoy(&id, manifest);
+        let mut verified = 0usize;
+        let mut modified = 0usize;
+        let mut missing = 0usize;
+        for o in &report.outcomes {
+            match o {
+                VerifyOutcome::Verified { .. } => verified += 1,
+                VerifyOutcome::Modified { .. } => modified += 1,
+                VerifyOutcome::Missing { .. } => missing += 1,
+            }
+        }
+        entries.insert(
+            id.clone(),
+            DecoyEntryStatus {
+                decoy_id: id,
+                verified,
+                modified,
+                missing,
+                verified_at: now.clone(),
+            },
+        );
+    }
+
+    // Record candidate decoy paths that already exist as real user files (checked only by daemon).
+    let mut existing_untracked = std::collections::BTreeSet::new();
+    for det in manager.detect_all(path_ctx) {
+        for f in det.resolved_files {
+            if manifest.get_by_path(&f.path).is_none() && f.path.exists() {
+                existing_untracked.insert(f.path.to_string_lossy().to_ascii_lowercase());
+            }
+        }
+    }
+
+    let snapshot = DecoyStatusSnapshot {
+        updated_at: now,
+        entries,
+        existing_untracked_paths: existing_untracked.into_iter().collect(),
+    };
+    snapshot.save(status_path)?;
+    Ok(snapshot)
+}
+
+/// Execute a [`DecoyCommandEnvelope`] inside the calling daemon process (self-exempt by PID).
+fn execute_decoy_command(
+    envelope: &DecoyCommandEnvelope,
+    manifest_path: &Path,
+    status_path: &Path,
+    path_ctx: &PathContext,
+) -> DecoyCommandResult {
+    let run = || -> Result<String> {
+        let spec_path = resolve_spec_path("decoys.toml")?;
+        let base_spec = DecoySpec::load(&spec_path)?;
+        let effective_spec = spec_with_custom_overrides(&base_spec, &envelope.custom_decoy_paths);
+        let manager = DecoyManager::new(effective_spec.clone());
+        let mut manifest = DecoyManifest::load(manifest_path).unwrap_or_default();
+
+        let msg = match &envelope.command {
+            DecoyCommand::Plant { decoy_id } => {
+                let report = manager.plant_decoy(decoy_id, path_ctx, &mut manifest)?;
+                manifest.save(manifest_path)?;
+                let planted = report
+                    .outcomes
+                    .iter()
+                    .filter(|o| matches!(o, PlantFileOutcome::Planted { .. }))
+                    .count();
+                let skipped = report
+                    .outcomes
+                    .iter()
+                    .filter(|o| matches!(o, PlantFileOutcome::SkippedExisting { .. }))
+                    .count();
+                format!("Armed '{decoy_id}': created {planted} file(s), skipped {skipped} existing file(s).")
+            }
+            DecoyCommand::ArmRecommended { decoy_ids } => {
+                let mut planted = 0usize;
+                let mut skipped = 0usize;
+                for id in decoy_ids {
+                    if let Ok(report) = manager.plant_decoy(id, path_ctx, &mut manifest) {
+                        for o in report.outcomes {
+                            match o {
+                                PlantFileOutcome::Planted { .. } => planted += 1,
+                                PlantFileOutcome::SkippedExisting { .. } => skipped += 1,
+                                PlantFileOutcome::AlreadyPlanted { .. } => {}
+                            }
+                        }
+                    }
+                }
+                manifest.save(manifest_path)?;
+                format!("Armed recommended decoys: created {planted} file(s), skipped {skipped} existing real file(s).")
+            }
+            DecoyCommand::Remove { decoy_id, force } => {
+                let report = manager.remove_decoy(decoy_id, &mut manifest, *force)?;
+                manifest.save(manifest_path)?;
+                let removed = report
+                    .outcomes
+                    .iter()
+                    .filter(|o| matches!(o, RemoveOutcome::Removed { .. }))
+                    .count();
+                let skipped = report
+                    .outcomes
+                    .iter()
+                    .filter(|o| matches!(o, RemoveOutcome::SkippedModified { .. }))
+                    .count();
+                format!("Removed '{decoy_id}': removed {removed} file(s), skipped {skipped} modified file(s).")
+            }
+            DecoyCommand::RemoveAll { decoy_ids } => {
+                let mut removed = 0usize;
+                let mut skipped = 0usize;
+                for id in decoy_ids {
+                    if let Ok(report) = manager.remove_decoy(id, &mut manifest, false) {
+                        for o in report.outcomes {
+                            match o {
+                                RemoveOutcome::Removed { .. } => removed += 1,
+                                RemoveOutcome::SkippedModified { .. } => skipped += 1,
+                                RemoveOutcome::AlreadyMissing { .. } => {}
+                            }
+                        }
+                    }
+                }
+                manifest.save(manifest_path)?;
+                format!("Removed {removed} decoy file(s); skipped {skipped} modified file(s).")
+            }
+            DecoyCommand::VerifyAll => {
+                let snap =
+                    verify_all_decoys_to_status(&manifest, &effective_spec, path_ctx, status_path)?;
+                return Ok(format!(
+                    "Verified {} armed decoy group(s).",
+                    snap.entries.len()
+                ));
+            }
+        };
+
+        verify_all_decoys_to_status(&manifest, &effective_spec, path_ctx, status_path)?;
+        Ok(msg)
+    };
+
+    match run() {
+        Ok(message) => DecoyCommandResult {
+            id: envelope.id.clone(),
+            ok: true,
+            message,
+        },
+        Err(err) => DecoyCommandResult {
+            id: envelope.id.clone(),
+            ok: false,
+            message: format!("{err:#}"),
+        },
+    }
+}
+
+/// Process any queued `*.cmd.json` files inside the live daemon's own PID.
+fn process_pending_decoy_commands(
+    cmd_dir: &Path,
+    manifest_path: &Path,
+    status_path: &Path,
+    path_ctx: &PathContext,
+) -> bool {
+    let Ok(entries) = fs::read_dir(cmd_dir) else {
+        return false;
+    };
+    let mut processed = false;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.ends_with(".cmd.json") || is_symlink_or_reparse(&path) {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(envelope) = serde_json::from_str::<DecoyCommandEnvelope>(&raw) else {
+            let _ = fs::remove_file(&path);
+            continue;
+        };
+        let Ok(safe_id) = validate_decoy_cmd_id(&envelope.id) else {
+            let _ = fs::remove_file(&path);
+            continue;
+        };
+        let result = execute_decoy_command(&envelope, manifest_path, status_path, path_ctx);
+        let res_path = cmd_dir.join(format!("{safe_id}.result.json"));
+        if let Ok(json) = serde_json::to_string_pretty(&result) {
+            let tmp = cmd_dir.join(format!("{safe_id}.result.json.tmp"));
+            if fs::write(&tmp, &json).is_ok() && fs::rename(&tmp, &res_path).is_err() {
+                let _ = fs::write(&res_path, &json);
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+        let _ = fs::remove_file(&path);
+        processed = true;
+    }
+    processed
+}
+
+/// Forward a decoy command to the running daemon (so this helper PID never touches decoys),
+/// or execute directly only when no live daemon holds the singleton mutex.
+fn handle_decoy_cmd_cli(envelope: DecoyCommandEnvelope) -> Result<()> {
+    let safe_id = validate_decoy_cmd_id(&envelope.id)?;
+    Config::ensure_data_dirs()?;
+
+    if is_live_daemon_running() {
+        let cmd_dir = Path::new(DECOY_COMMANDS_DIR);
+        let cmd_path = cmd_dir.join(format!("{safe_id}.cmd.json"));
+        let res_path = cmd_dir.join(format!("{safe_id}.result.json"));
+        let json = serde_json::to_vec_pretty(&envelope)?;
+        let tmp = cmd_dir.join(format!("{safe_id}.cmd.json.tmp"));
+        fs::write(&tmp, &json)?;
+        if fs::rename(&tmp, &cmd_path).is_err() {
+            fs::write(&cmd_path, &json)?;
+            let _ = fs::remove_file(&tmp);
+        }
+        lock_down_data_dir(DATA_DIR)?;
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if res_path.exists() && !is_symlink_or_reparse(&res_path) {
+                let raw = fs::read_to_string(&res_path)?;
+                let _ = fs::remove_file(&res_path);
+                let result: DecoyCommandResult = serde_json::from_str(&raw)?;
+                if result.ok {
+                    eprintln!("{}", result.message);
+                    return Ok(());
+                }
+                anyhow::bail!("{}", result.message);
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        let _ = fs::remove_file(&cmd_path);
+        anyhow::bail!("timed out waiting for live FYPOS daemon to execute decoy command");
+    }
+
+    let result = execute_decoy_command(
+        &envelope,
+        Path::new(DECOY_MANIFEST_PATH),
+        Path::new(DECOY_STATUS_PATH),
+        &PathContext::from_system(),
+    );
+    lock_down_data_dir(DATA_DIR)?;
+    if result.ok {
+        eprintln!("{}", result.message);
+        Ok(())
+    } else {
+        anyhow::bail!("{}", result.message);
+    }
+}
+
+/// Holds the global named mutex ensuring only one live `fypos-daemon` instance runs.
+#[cfg(windows)]
+struct SingleInstanceGuard(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl SingleInstanceGuard {
+    fn acquire(name: &str) -> Result<Self> {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+        use windows::Win32::System::Threading::CreateMutexW;
+
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let handle = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }
+            .with_context(|| format!("CreateMutexW failed for {name}"))?;
+        let last_err = unsafe { GetLastError() };
+        if last_err == ERROR_ALREADY_EXISTS {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            anyhow::bail!("FYPOS daemon is already running.");
+        }
+        Ok(Self(handle))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::CloseHandle;
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct SingleInstanceGuard;
+
+#[cfg(not(windows))]
+impl SingleInstanceGuard {
+    fn acquire(_name: &str) -> Result<Self> {
+        Ok(Self)
+    }
+}
+
+fn ensure_admin(action: &str) -> Result<()> {
+    if cfg!(windows) && !is_current_process_elevated() {
+        anyhow::bail!("administrator privileges are required for {action}");
+    }
+    Ok(())
+}
+
+fn decode_hex_json<T: serde::de::DeserializeOwned>(hex_str: &str, label: &str) -> Result<T> {
+    let bytes =
+        decode_hex_bytes(hex_str).with_context(|| format!("invalid hex payload for {label}"))?;
+    serde_json::from_slice(&bytes).with_context(|| format!("invalid JSON payload for {label}"))
+}
+
+fn decode_hex_bytes(hex_str: &str) -> Result<Vec<u8>> {
+    let s = hex_str.trim();
+    if !s.len().is_multiple_of(2) {
+        anyhow::bail!("hex string has odd length");
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let bytes = s.as_bytes();
+    for pair in bytes.as_chunks::<2>().0 {
+        let hi = (pair[0] as char)
+            .to_digit(16)
+            .ok_or_else(|| anyhow::anyhow!("invalid hex digit"))?;
+        let lo = (pair[1] as char)
+            .to_digit(16)
+            .ok_or_else(|| anyhow::anyhow!("invalid hex digit"))?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Ok(out)
+}
+
+fn validate_quarantine_filename(name: &str) -> Result<PathBuf> {
+    let p = Path::new(name);
+    let mut comps = p.components();
+    let Some(Component::Normal(file)) = comps.next() else {
+        anyhow::bail!("invalid quarantine filename '{name}'");
+    };
+    if comps.next().is_some() {
+        anyhow::bail!("quarantine filename must not contain path separators: '{name}'");
+    }
+    let file_str = file.to_string_lossy();
+    if !file_str.ends_with(".quarantined") {
+        anyhow::bail!("quarantine filename must end with .quarantined: '{name}'");
+    }
+    Ok(PathBuf::from(QUARANTINE_DIR).join(file))
+}
+
+fn read_verified_temp_json<T: serde::de::DeserializeOwned>(
+    src_path: &Path,
+    expected_sha256: &str,
+    label: &str,
+) -> Result<T> {
+    if is_symlink_or_reparse(src_path) {
+        anyhow::bail!(
+            "refusing to read symlink/reparse point {}",
+            src_path.display()
+        );
+    }
+    if !is_valid_sha256_hex(expected_sha256) {
+        anyhow::bail!("invalid expected SHA-256 digest for {label}");
+    }
+    let bytes = fs::read(src_path)
+        .with_context(|| format!("failed to read {label} from {}", src_path.display()))?;
+    let actual_sha = sha256_hex(&bytes);
+    if actual_sha != expected_sha256.trim().to_ascii_lowercase() {
+        anyhow::bail!(
+            "{label} SHA-256 mismatch (expected {expected_sha256}, got {actual_sha}); file may have been swapped before elevated read"
+        );
+    }
+    let parsed = serde_json::from_slice(&bytes)
+        .with_context(|| format!("invalid JSON for {label} in {}", src_path.display()))?;
+    let temp_dir = std::env::temp_dir();
+    if src_path.starts_with(&temp_dir) {
+        let _ = fs::remove_file(src_path);
+    }
+    Ok(parsed)
+}
+
+/// Persist an `AlwaysAllowRequest` atomically to `config_path` and `log_store`,
+/// rolling back `config_path` if appending the `Trusted` event fails so neither file is
+/// left half-applied.
+fn apply_always_allow_state(
+    req: &AlwaysAllowRequest,
+    config_path: &Path,
+    log_store: &LogStore,
+) -> Result<()> {
+    if !looks_like_absolute_windows_path(&req.exe_path) {
+        anyhow::bail!("exe_path must be a concrete absolute Windows path");
+    }
+    if !is_valid_sha256_hex(&req.sha256) {
+        anyhow::bail!("sha256 must be a valid 64-character hex digest");
+    }
+    let normalized_sha = req.sha256.trim().to_ascii_lowercase();
+    let exe_path = Path::new(&req.exe_path);
+    if exe_path.exists() {
+        let actual = sha256_file(exe_path)
+            .with_context(|| format!("failed to verify SHA-256 of {}", exe_path.display()))?;
+        if actual != normalized_sha {
+            anyhow::bail!(
+                "file changed since confirmation (expected {normalized_sha}, got {actual}); aborting Always allow"
+            );
+        }
+    }
+
+    let previous_raw = if config_path.exists() {
+        Some(fs::read(config_path).with_context(|| {
+            format!(
+                "failed to read existing config at {}",
+                config_path.display()
+            )
+        })?)
+    } else {
+        None
+    };
+
+    let mut cfg = Config::load(config_path)?;
+    cfg.allow_program_at(
+        req.exe_path.clone(),
+        normalized_sha.clone(),
+        Some(now_utc_iso8601()),
+    );
+    cfg.save(config_path)?;
+
+    let process_name = if req.process_name.trim().is_empty() {
+        exe_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| req.exe_path.clone())
+    } else {
+        req.process_name.clone()
+    };
+    let trust_record = EventRecord {
+        timestamp: now_utc_iso8601(),
+        file_path: req.exe_path.clone(),
+        sha256: Some(normalized_sha),
+        parent_process: None,
+        command_line: None,
+        decoy_touched: req.decoy_touched.clone(),
+        action: EventAction::Trusted,
+        pid: req.pid,
+        process_start_time: req.process_start_time,
+        process_name,
+    };
+
+    if let Err(err) = log_store.append(&trust_record) {
+        // Roll back config.toml so Always allow is never half-applied.
+        match previous_raw {
+            Some(bytes) => {
+                let _ = fs::write(config_path, bytes);
+            }
+            None => {
+                let _ = fs::remove_file(config_path);
+            }
+        }
+        return Err(err).context("failed to append Trusted event; rolled back config.toml");
+    }
+    Ok(())
+}
+
+/// Restrict `--append-event-hex` to only the event types the UI legitimately records.
+fn validate_ui_appended_event(event: &EventRecord) -> Result<()> {
+    if event.action != EventAction::Trusted {
+        anyhow::bail!(
+            "UI helper may only append 'trusted' events (rejected {:?})",
+            event.action
+        );
+    }
+    if !can_always_allow_event(event) {
+        anyhow::bail!("'trusted' event must include a concrete absolute path and valid SHA-256");
+    }
+    Ok(())
+}
+
+fn validate_startup_backup_id(id: &str) -> Result<PathBuf> {
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+        || id.contains("..")
+    {
+        anyhow::bail!("invalid startup backup id '{id}'");
+    }
+    Ok(PathBuf::from(STARTUP_BACKUP_DIR).join(format!("{id}.json")))
+}
+
+/// Restore a quarantined file ONLY to the daemon-recorded `original_path`, never overwriting.
+fn restore_quarantine_from_metadata(quarantined_path: &Path) -> Result<PathBuf> {
+    if is_symlink_or_reparse(quarantined_path) {
+        anyhow::bail!(
+            "refusing to restore symlink/reparse point {}",
+            quarantined_path.display()
+        );
+    }
+    let meta_path = quarantine_meta_path(quarantined_path);
+    if is_symlink_or_reparse(&meta_path) {
+        anyhow::bail!(
+            "refusing to read symlink/reparse metadata {}",
+            meta_path.display()
+        );
+    }
+    let meta = QuarantineMetadata::load(&meta_path).with_context(|| {
+        format!(
+            "missing or invalid daemon quarantine metadata at {} (cannot restore without recorded original path)",
+            meta_path.display()
+        )
+    })?;
+    if !looks_like_absolute_windows_path(&meta.original_path) {
+        anyhow::bail!(
+            "recorded original path is not an absolute Windows path: '{}'",
+            meta.original_path
+        );
+    }
+    let dest = PathBuf::from(&meta.original_path);
+    if is_symlink_or_reparse(&dest) {
+        anyhow::bail!(
+            "refusing to restore over symlink/reparse point {}",
+            dest.display()
+        );
+    }
+    if dest.exists() {
+        anyhow::bail!(
+            "refusing to overwrite existing file at original path {}",
+            dest.display()
+        );
+    }
+    let bytes = fs::read(quarantined_path)
+        .with_context(|| format!("failed to read {}", quarantined_path.display()))?;
+    if let Some(expected) = meta.sha256.as_deref() {
+        let actual = sha256_hex(&bytes);
+        if actual != expected.trim().to_ascii_lowercase() {
+            anyhow::bail!(
+                "quarantined file SHA-256 mismatch (expected {expected}, got {actual}); aborting restore"
+            );
+        }
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create restore directory {}", parent.display()))?;
+    }
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dest)
+        .with_context(|| format!("refusing to overwrite or open {}", dest.display()))?;
+    out.write_all(&bytes)
+        .with_context(|| format!("failed to write restored file {}", dest.display()))?;
+    drop(out);
+
+    fs::remove_file(quarantined_path).with_context(|| {
+        format!(
+            "restored file, but failed to remove {}",
+            quarantined_path.display()
+        )
+    })?;
+    let _ = fs::remove_file(&meta_path);
+    Ok(dest)
+}
 
 #[cfg(windows)]
 windows_service::define_windows_service!(ffi_service_main, service_main);
@@ -46,6 +720,29 @@ fn main() -> Result<()> {
         return run_test_fire_child(target);
     }
 
+    if args.iter().any(|a| a == "--emergency-resume") {
+        ensure_admin("--emergency-resume")?;
+        return run_emergency_resume();
+    }
+
+    if args.first().map(String::as_str) == Some("--test-fire-to-file") {
+        let out_path = PathBuf::from(
+            args.get(1)
+                .context("--test-fire-to-file requires <output_path>")?,
+        );
+        if is_symlink_or_reparse(&out_path) {
+            anyhow::bail!(
+                "refusing to write symlink/reparse point {}",
+                out_path.display()
+            );
+        }
+        let report = run_test_fire_collect()?;
+        fs::write(&out_path, &report).with_context(|| {
+            format!("failed to write test-fire report to {}", out_path.display())
+        })?;
+        return Ok(());
+    }
+
     if args.iter().any(|a| a == "--test-fire") {
         return run_test_fire();
     }
@@ -54,6 +751,7 @@ fn main() -> Result<()> {
         args.first().map(String::as_str),
         Some("--resume-pid") | Some("--allow-once")
     ) {
+        ensure_admin("--allow-once")?;
         let pid: u32 = args
             .get(1)
             .context("--allow-once requires <pid> <exe_path> [start_time] [decoy]")?
@@ -70,9 +768,11 @@ fn main() -> Result<()> {
             }
         });
         let decoy = args.get(4).map(String::as_str).unwrap_or("unknown");
+        Config::ensure_data_dirs()?;
         let log_store = LogStore::new(EVENTS_LOG_PATH);
         let fw_removed =
             responder::resume_process_verified(pid, exe_path, start_time, decoy, &log_store)?;
+        lock_down_data_dir(DATA_DIR)?;
         eprintln!(
             "Allowed once: resumed PID {pid} ({exe_path}) and verified running. Firewall rule removed: {fw_removed}."
         );
@@ -80,6 +780,7 @@ fn main() -> Result<()> {
     }
 
     if args.first().map(String::as_str) == Some("--quarantine-pid") {
+        ensure_admin("--quarantine-pid")?;
         let pid: u32 = args
             .get(1)
             .context("--quarantine-pid requires <pid> <exe_path> <decoy> [start_time]")?
@@ -96,6 +797,7 @@ fn main() -> Result<()> {
                 s.parse().ok()
             }
         });
+        Config::ensure_data_dirs()?;
         let log_store = LogStore::new(EVENTS_LOG_PATH);
         let dest = responder::terminate_and_quarantine_verified(
             pid,
@@ -105,26 +807,443 @@ fn main() -> Result<()> {
             decoy,
             &log_store,
         )?;
+        lock_down_data_dir(DATA_DIR)?;
         eprintln!("Quarantined PID {pid} to {}", dest.display());
         return Ok(());
     }
 
     if args.first().map(String::as_str) == Some("--unblock-exe") {
+        ensure_admin("--unblock-exe")?;
         let exe_path = args.get(1).context("--unblock-exe requires <exe_path>")?;
         responder::unblock_executable_outbound(exe_path)?;
         eprintln!("Removed outbound firewall block rule for {exe_path}");
         return Ok(());
     }
 
-    if args.iter().any(|a| a == "--daemon") {
-        return run_daemon();
+    if args.first().map(String::as_str) == Some("--always-allow-hex") {
+        ensure_admin("--always-allow-hex")?;
+        let hex_payload = args
+            .get(1)
+            .context("--always-allow-hex requires a hex-encoded JSON AlwaysAllowRequest")?;
+        let req: AlwaysAllowRequest = decode_hex_json(hex_payload, "AlwaysAllowRequest")?;
+        if !looks_like_absolute_windows_path(&req.exe_path) {
+            anyhow::bail!("exe_path must be a concrete absolute Windows path");
+        }
+        if !is_valid_sha256_hex(&req.sha256) {
+            anyhow::bail!("sha256 must be a valid 64-character hex digest");
+        }
+        let normalized_sha = req.sha256.trim().to_ascii_lowercase();
+        let exe_path = Path::new(&req.exe_path);
+        if exe_path.exists() {
+            let actual = sha256_file(exe_path)
+                .with_context(|| format!("failed to verify SHA-256 of {}", exe_path.display()))?;
+            if actual != normalized_sha {
+                anyhow::bail!(
+                    "file changed since confirmation (expected {normalized_sha}, got {actual}); aborting Always allow"
+                );
+            }
+        }
+        Config::ensure_data_dirs()?;
+        let log_store = LogStore::new(EVENTS_LOG_PATH);
+        if req.resume_live && req.pid > 0 {
+            let info = responder::resolve_process_info(req.pid);
+            if !responder::pid_matches_expected_path(info.exe_path.as_deref(), &req.exe_path) {
+                anyhow::bail!(
+                    "PID {} no longer matches '{}'; refusing to resume",
+                    req.pid,
+                    req.exe_path
+                );
+            }
+            if let Some(expected_start) = req.process_start_time {
+                if info.creation_time != Some(expected_start) {
+                    anyhow::bail!("PID {} start time changed; refusing to resume", req.pid);
+                }
+            }
+            responder::resume_process(req.pid)?;
+            if !fypos_core::is_process_alive_matching(
+                req.pid,
+                &req.exe_path,
+                req.process_start_time,
+            ) {
+                anyhow::bail!("PID {} is no longer running after resume attempt", req.pid);
+            }
+        }
+        apply_always_allow_state(&req, Path::new(CONFIG_PATH), &log_store)?;
+        // Remove firewall rule only after config.toml and events.jsonl both succeeded
+        // (best-effort because log-only events may have no firewall rule).
+        let _ = responder::unblock_executable_outbound(&req.exe_path);
+        lock_down_data_dir(DATA_DIR)?;
+        eprintln!(
+            "Always allowed '{}' (path + SHA-256). If it updates, allow it again.",
+            req.exe_path
+        );
+        return Ok(());
+    }
+
+    if args.first().map(String::as_str) == Some("--decoy-cmd-hex") {
+        ensure_admin("--decoy-cmd-hex")?;
+        let hex_payload = args
+            .get(1)
+            .context("--decoy-cmd-hex requires a hex-encoded JSON DecoyCommandEnvelope")?;
+        let envelope: DecoyCommandEnvelope = decode_hex_json(hex_payload, "DecoyCommandEnvelope")?;
+        return handle_decoy_cmd_cli(envelope);
+    }
+
+    if args.first().map(String::as_str) == Some("--decoy-cmd-file") {
+        ensure_admin("--decoy-cmd-file")?;
+        let src_path = PathBuf::from(
+            args.get(1)
+                .context("--decoy-cmd-file requires <json_path> <expected_sha256>")?,
+        );
+        let expected_sha = args
+            .get(2)
+            .context("--decoy-cmd-file requires <json_path> <expected_sha256>")?;
+        let envelope: DecoyCommandEnvelope =
+            read_verified_temp_json(&src_path, expected_sha, "DecoyCommandEnvelope")?;
+        return handle_decoy_cmd_cli(envelope);
+    }
+
+    if args.first().map(String::as_str) == Some("--lock-data-dir") {
+        ensure_admin("--lock-data-dir")?;
+        Config::ensure_data_dirs_locked()?;
+        eprintln!("Locked down {DATA_DIR} permissions (SYSTEM/Administrators write, Users read).");
+        return Ok(());
+    }
+
+    if args.first().map(String::as_str) == Some("--save-config-hex") {
+        ensure_admin("--save-config-hex")?;
+        let hex_payload = args
+            .get(1)
+            .context("--save-config-hex requires a hex-encoded JSON Config")?;
+        let cfg: Config = decode_hex_json(hex_payload, "Config")?;
+        Config::ensure_data_dirs()?;
+        cfg.save(CONFIG_PATH)?;
+        lock_down_data_dir(DATA_DIR)?;
+        eprintln!("Saved {CONFIG_PATH}.");
+        return Ok(());
+    }
+
+    if args.first().map(String::as_str) == Some("--save-manifest") {
+        ensure_admin("--save-manifest")?;
+        let src_path = PathBuf::from(
+            args.get(1)
+                .context("--save-manifest requires <manifest_json_path> <expected_sha256>")?,
+        );
+        let expected_sha = args
+            .get(2)
+            .context("--save-manifest requires <manifest_json_path> <expected_sha256>")?;
+        let manifest: DecoyManifest =
+            read_verified_temp_json(&src_path, expected_sha, "DecoyManifest")?;
+        Config::ensure_data_dirs()?;
+        manifest.save(DECOY_MANIFEST_PATH)?;
+        lock_down_data_dir(DATA_DIR)?;
+        eprintln!("Saved {DECOY_MANIFEST_PATH}.");
+        return Ok(());
+    }
+
+    if args.first().map(String::as_str) == Some("--append-event-hex") {
+        ensure_admin("--append-event-hex")?;
+        let hex_payload = args
+            .get(1)
+            .context("--append-event-hex requires a hex-encoded JSON EventRecord")?;
+        let event: EventRecord = decode_hex_json(hex_payload, "EventRecord")?;
+        validate_ui_appended_event(&event)?;
+        Config::ensure_data_dirs()?;
+        LogStore::new(EVENTS_LOG_PATH).append(&event)?;
+        lock_down_data_dir(DATA_DIR)?;
+        eprintln!("Appended event to {EVENTS_LOG_PATH}.");
+        return Ok(());
+    }
+
+    if args.first().map(String::as_str) == Some("--save-startup-baseline") {
+        ensure_admin("--save-startup-baseline")?;
+        let src_path = PathBuf::from(
+            args.get(1)
+                .context("--save-startup-baseline requires <json_path> <expected_sha256>")?,
+        );
+        let expected_sha = args
+            .get(2)
+            .context("--save-startup-baseline requires <json_path> <expected_sha256>")?;
+        let baseline: StartupBaseline =
+            read_verified_temp_json(&src_path, expected_sha, "StartupBaseline")?;
+        Config::ensure_data_dirs()?;
+        baseline.save(STARTUP_BASELINE_PATH)?;
+        lock_down_data_dir(DATA_DIR)?;
+        eprintln!("Saved {STARTUP_BASELINE_PATH}.");
+        return Ok(());
+    }
+
+    if args.first().map(String::as_str) == Some("--save-startup-diff") {
+        ensure_admin("--save-startup-diff")?;
+        let src_path = PathBuf::from(
+            args.get(1)
+                .context("--save-startup-diff requires <json_path> <expected_sha256>")?,
+        );
+        let expected_sha = args
+            .get(2)
+            .context("--save-startup-diff requires <json_path> <expected_sha256>")?;
+        let diff: StartupDiff = read_verified_temp_json(&src_path, expected_sha, "StartupDiff")?;
+        Config::ensure_data_dirs()?;
+        diff.save(STARTUP_DIFF_PATH)?;
+        lock_down_data_dir(DATA_DIR)?;
+        eprintln!("Saved {STARTUP_DIFF_PATH}.");
+        return Ok(());
+    }
+
+    if args.first().map(String::as_str) == Some("--save-startup-backup") {
+        ensure_admin("--save-startup-backup")?;
+        let src_path = PathBuf::from(
+            args.get(1)
+                .context("--save-startup-backup requires <json_path> <expected_sha256>")?,
+        );
+        let expected_sha = args
+            .get(2)
+            .context("--save-startup-backup requires <json_path> <expected_sha256>")?;
+        let entry: StartupEntry = read_verified_temp_json(&src_path, expected_sha, "StartupEntry")?;
+        Config::ensure_data_dirs()?;
+        let backup = save_startup_backup(&entry, Path::new(STARTUP_BACKUP_DIR))?;
+        lock_down_data_dir(DATA_DIR)?;
+        eprintln!("Saved startup backup {}.", backup.id);
+        return Ok(());
+    }
+
+    if args.first().map(String::as_str) == Some("--restore-startup-backup") {
+        ensure_admin("--restore-startup-backup")?;
+        let id = args
+            .get(1)
+            .context("--restore-startup-backup requires <backup_id>")?;
+        let meta_path = validate_startup_backup_id(id)?;
+        if is_symlink_or_reparse(&meta_path) {
+            anyhow::bail!(
+                "refusing to read symlink/reparse backup {}",
+                meta_path.display()
+            );
+        }
+        let raw = fs::read_to_string(&meta_path)
+            .with_context(|| format!("failed to read backup {}", meta_path.display()))?;
+        let backup: StartupBackup = serde_json::from_str(&raw)
+            .with_context(|| format!("invalid backup JSON at {}", meta_path.display()))?;
+        restore_startup_backup(&backup, Path::new(STARTUP_BACKUP_DIR))?;
+        lock_down_data_dir(DATA_DIR)?;
+        eprintln!("Restored startup backup {id}.");
+        return Ok(());
+    }
+
+    if args.first().map(String::as_str) == Some("--disable-startup-entry") {
+        ensure_admin("--disable-startup-entry")?;
+        let src_path = PathBuf::from(
+            args.get(1)
+                .context("--disable-startup-entry requires <json_path> <expected_sha256>")?,
+        );
+        let expected_sha = args
+            .get(2)
+            .context("--disable-startup-entry requires <json_path> <expected_sha256>")?;
+        let entry: StartupEntry = read_verified_temp_json(&src_path, expected_sha, "StartupEntry")?;
+        Config::ensure_data_dirs()?;
+        let backup = save_startup_backup(&entry, Path::new(STARTUP_BACKUP_DIR))?;
+        disable_startup_entry_admin(&entry)
+            .with_context(|| format!("backup retained as {}", backup.id))?;
+        lock_down_data_dir(DATA_DIR)?;
+        eprintln!(
+            "Disabled/removed '{}' (backup saved as {}).",
+            entry.name, backup.id
+        );
+        return Ok(());
+    }
+
+    if args.first().map(String::as_str) == Some("--uninstall-autostart") {
+        ensure_admin("--uninstall-autostart")?;
+        let summary = uninstall_autostart_admin()?;
+        eprintln!("{summary}");
+        return Ok(());
+    }
+
+    if args.first().map(String::as_str) == Some("--uninstall-all") {
+        ensure_admin("--uninstall-all")?;
+        let manifest = DecoyManifest::load(DECOY_MANIFEST_PATH).unwrap_or_default();
+        let decoy_ids: Vec<String> = manifest
+            .files
+            .values()
+            .map(|f| f.decoy_id.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if !decoy_ids.is_empty() {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let cfg = Config::load(CONFIG_PATH).unwrap_or_default();
+            let env = DecoyCommandEnvelope {
+                id: format!("uninstall-{}-{nonce}", std::process::id()),
+                command: DecoyCommand::RemoveAll { decoy_ids },
+                custom_decoy_paths: cfg.custom_decoy_paths,
+            };
+            handle_decoy_cmd_cli(env)?;
+        }
+        let summary = uninstall_autostart_admin()?;
+        eprintln!("{summary}");
+        return Ok(());
+    }
+
+    if args.first().map(String::as_str) == Some("--delete-quarantine") {
+        ensure_admin("--delete-quarantine")?;
+        let name = args
+            .get(1)
+            .context("--delete-quarantine requires <filename.quarantined>")?;
+        let full = validate_quarantine_filename(name)?;
+        if is_symlink_or_reparse(&full) {
+            anyhow::bail!(
+                "refusing to delete symlink/reparse point {}",
+                full.display()
+            );
+        }
+        fs::remove_file(&full).with_context(|| format!("failed to delete {}", full.display()))?;
+        let meta_path = quarantine_meta_path(&full);
+        if meta_path.exists() && !is_symlink_or_reparse(&meta_path) {
+            let _ = fs::remove_file(&meta_path);
+        }
+        eprintln!("Permanently deleted {}.", full.display());
+        return Ok(());
+    }
+
+    if args.first().map(String::as_str) == Some("--restore-quarantine") {
+        ensure_admin("--restore-quarantine")?;
+        let name = args
+            .get(1)
+            .context("--restore-quarantine requires <filename.quarantined>")?;
+        if args.len() > 2 {
+            anyhow::bail!(
+                "--restore-quarantine accepts only <filename.quarantined>; destination is always the daemon-recorded original path"
+            );
+        }
+        let full = validate_quarantine_filename(name)?;
+        let dest = restore_quarantine_from_metadata(&full)?;
+        eprintln!("Restored {} to {}.", full.display(), dest.display());
+        return Ok(());
     }
 
     if args.iter().any(|a| a == "--console") {
-        return run_console();
+        let dry_run = args.iter().any(|a| a == "--dry-run");
+        return run_console(dry_run);
+    }
+
+    if args.iter().any(|a| a == "--daemon") || args.iter().any(|a| a == "--dry-run") {
+        let dry_run = args.iter().any(|a| a == "--dry-run");
+        return run_daemon(dry_run);
     }
 
     run_as_service()
+}
+
+fn delete_reg_value_admin(key: &str, value_name: &str) -> Result<()> {
+    let out = Command::new("reg")
+        .args(["delete", key, "/v", value_name, "/f"])
+        .output()
+        .context("failed to run reg.exe")?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let code = out.status.code().unwrap_or(1);
+    anyhow::bail!("reg.exe exited with code {code}: {stderr}");
+}
+
+fn disable_startup_entry_admin(entry: &StartupEntry) -> Result<()> {
+    use fypos_core::StartupSource;
+    match entry.source {
+        StartupSource::RegistryHkcuRun => delete_reg_value_admin(
+            r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+            &entry.name,
+        ),
+        StartupSource::RegistryHkcuRunOnce => delete_reg_value_admin(
+            r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce",
+            &entry.name,
+        ),
+        StartupSource::RegistryHklmRun => delete_reg_value_admin(
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+            &entry.name,
+        ),
+        StartupSource::RegistryHklmRunOnce => delete_reg_value_admin(
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce",
+            &entry.name,
+        ),
+        StartupSource::StartupFolderUser | StartupSource::StartupFolderProgramData => {
+            let p = Path::new(&entry.command);
+            if is_symlink_or_reparse(p) {
+                anyhow::bail!("refusing to remove symlink/reparse point {}", p.display());
+            }
+            fs::remove_file(p).with_context(|| format!("failed to remove {}", p.display()))
+        }
+        StartupSource::ScheduledTask => {
+            let out = Command::new("schtasks")
+                .args(["/Change", "/TN", &entry.name, "/DISABLE"])
+                .output()
+                .context("failed to run schtasks.exe")?;
+            if out.status.success() {
+                return Ok(());
+            }
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let code = out.status.code().unwrap_or(1);
+            anyhow::bail!("schtasks.exe exited with code {code}: {stderr}");
+        }
+    }
+}
+
+/// Remove the elevated `FYPOS` scheduled task and clean up any legacy `FYPOS` Windows Service.
+fn uninstall_autostart_admin() -> Result<String> {
+    let mut actions = Vec::new();
+    let mut errors = Vec::new();
+
+    // Remove scheduled task if present.
+    let task_exists = Command::new("schtasks")
+        .args(["/Query", "/TN", SERVICE_NAME])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if task_exists {
+        let out = Command::new("schtasks")
+            .args(["/Delete", "/TN", SERVICE_NAME, "/F"])
+            .output()
+            .context("failed to run schtasks.exe")?;
+        if out.status.success() {
+            actions.push("removed startup task".to_string());
+        } else {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let code = out.status.code().unwrap_or(1);
+            errors.push(format!(
+                "schtasks /Delete exited with code {code}: {stderr}"
+            ));
+        }
+    }
+
+    // Clean up any legacy FYPOS Windows Service if present.
+    let service_exists = Command::new("sc")
+        .args(["query", SERVICE_NAME])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if service_exists {
+        let _ = Command::new("sc").args(["stop", SERVICE_NAME]).output();
+        let out = Command::new("sc")
+            .args(["delete", SERVICE_NAME])
+            .output()
+            .context("failed to run sc.exe")?;
+        if out.status.success() {
+            actions.push("removed legacy Windows service".to_string());
+        } else {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let code = out.status.code().unwrap_or(1);
+            errors.push(format!("sc.exe delete exited with code {code}: {stderr}"));
+        }
+    }
+
+    if !errors.is_empty() {
+        anyhow::bail!("{}", errors.join(" | "));
+    }
+    if actions.is_empty() {
+        Ok("No FYPOS startup task or legacy service was installed.".to_string())
+    } else {
+        Ok(format!("Uninstalled: {}.", actions.join(", ")))
+    }
 }
 
 fn load_whitelist_resolved() -> Result<(PathBuf, WhitelistSpec)> {
@@ -170,10 +1289,42 @@ struct LiveRuntime {
     seen_event_count: usize,
     auto_update_enabled: bool,
     notifications_enabled: bool,
+    allowed_program_statuses: std::collections::BTreeMap<String, AllowedProgramFileStatus>,
+}
+
+/// Verify each allowed program's file existence and SHA-256 inside `fypos-daemon` so
+/// `fypos-ui` never touches or hashes executables directly.
+fn verify_allowed_programs(
+    allowed: &[AllowedProgram],
+) -> std::collections::BTreeMap<String, AllowedProgramFileStatus> {
+    let mut out = std::collections::BTreeMap::new();
+    for prog in allowed {
+        let key = normalize_exe_path(&prog.path);
+        let p = Path::new(&prog.path);
+        let status = if !p.exists() {
+            AllowedProgramFileStatus::Missing
+        } else {
+            let expected = prog.sha256.trim().to_ascii_lowercase();
+            match sha256_file(p) {
+                Ok(actual) if !expected.is_empty() && actual == expected => {
+                    AllowedProgramFileStatus::Ok
+                }
+                Ok(_) => AllowedProgramFileStatus::Changed,
+                Err(_) => AllowedProgramFileStatus::Unknown,
+            }
+        };
+        out.insert(key, status);
+    }
+    out
 }
 
 impl LiveRuntime {
-    fn load(config_path: PathBuf, manifest_path: PathBuf, log_path: PathBuf) -> Self {
+    fn load(
+        config_path: PathBuf,
+        manifest_path: PathBuf,
+        log_path: PathBuf,
+        dry_run: bool,
+    ) -> Self {
         let log_store = LogStore::new(&log_path);
         let config = Config::load(&config_path).unwrap_or_else(|err| {
             eprintln!(
@@ -205,11 +1356,14 @@ impl LiveRuntime {
         initial_state.allowed_programs = config.allowed_programs.clone();
         let state = Arc::new(RwLock::new(initial_state));
         let index = Arc::new(RwLock::new(etw::DecoyPathIndex::from_manifest(&manifest)));
-        let responder = Arc::new(responder::Responder::new_shared(
-            Arc::clone(&state),
-            PathContext::from_system(),
-            log_store.clone(),
-        ));
+        let responder = Arc::new(
+            responder::Responder::new_shared(
+                Arc::clone(&state),
+                PathContext::from_system(),
+                log_store.clone(),
+            )
+            .with_dry_run(dry_run),
+        );
 
         let wl_stamp = wl_path_opt
             .as_deref()
@@ -220,6 +1374,8 @@ impl LiveRuntime {
                 modified: None,
             });
         let initial_events_len = log_store.read_all().map(|e| e.len()).unwrap_or(0);
+
+        let initial_allowed_statuses = verify_allowed_programs(&config.allowed_programs);
 
         Self {
             config_stamp: responder::FileStamp::of(&config_path),
@@ -235,6 +1391,13 @@ impl LiveRuntime {
             log_store,
             auto_update_enabled: config.auto_update_enabled,
             notifications_enabled: config.notifications_enabled,
+            allowed_program_statuses: initial_allowed_statuses,
+        }
+    }
+
+    fn refresh_allowed_program_statuses(&mut self) {
+        if let Ok(allowed) = self.state.read().map(|g| g.allowed_programs.clone()) {
+            self.allowed_program_statuses = verify_allowed_programs(&allowed);
         }
     }
 
@@ -258,6 +1421,7 @@ impl LiveRuntime {
                     }
                     self.auto_update_enabled = cfg.auto_update_enabled;
                     self.notifications_enabled = cfg.notifications_enabled;
+                    self.allowed_program_statuses = verify_allowed_programs(&cfg.allowed_programs);
                     tracing::info!(
                         monitoring = cfg.monitoring_enabled,
                         freeze = cfg.freeze_on_hit,
@@ -377,14 +1541,57 @@ fn write_daemon_status(runtime: &LiveRuntime, etw_running: bool, etw_error: Opti
         etw_running,
         armed_decoys,
         error,
+        allowed_program_statuses: runtime.allowed_program_statuses.clone(),
     };
     if let Err(err) = status.save(DAEMON_STATUS_PATH) {
         tracing::debug!(%err, "failed to write daemon_status.json heartbeat");
     }
 }
 
-fn run_event_loop(mut runtime: LiveRuntime, shutdown_rx: mpsc::Receiver<()>) -> Result<()> {
+fn run_event_loop(
+    mut runtime: LiveRuntime,
+    shutdown_rx: mpsc::Receiver<()>,
+    _instance_guard: SingleInstanceGuard,
+) -> Result<()> {
+    Config::ensure_data_dirs_locked().with_context(|| {
+        format!("failed to lock down {DATA_DIR} ACLs; refusing to run with unsafe permissions")
+    })?;
+
+    notify::ensure_toast_app_id_registered();
     spawn_update_check(runtime.auto_update_enabled, runtime.notifications_enabled);
+
+    let path_ctx = PathContext::from_system();
+    let refresh_decoy_status = |manifest_path: &Path| {
+        let Ok(manifest) = DecoyManifest::load(manifest_path) else {
+            return;
+        };
+        let Ok(spec_path) = resolve_spec_path("decoys.toml") else {
+            return;
+        };
+        let Ok(base_spec) = DecoySpec::load(&spec_path) else {
+            return;
+        };
+        let cfg = Config::load(CONFIG_PATH).unwrap_or_default();
+        let eff_spec = spec_with_custom_overrides(&base_spec, &cfg.custom_decoy_paths);
+        if let Err(err) = verify_all_decoys_to_status(
+            &manifest,
+            &eff_spec,
+            &path_ctx,
+            Path::new(DECOY_STATUS_PATH),
+        ) {
+            tracing::warn!(%err, "failed to update decoy_status.json");
+        }
+    };
+
+    // Process any commands queued before daemon start and publish initial decoy verification status.
+    process_pending_decoy_commands(
+        Path::new(DECOY_COMMANDS_DIR),
+        &runtime.manifest_path,
+        Path::new(DECOY_STATUS_PATH),
+        &path_ctx,
+    );
+    runtime.reload_if_changed();
+    refresh_decoy_status(&runtime.manifest_path);
 
     let mut monitor: Option<etw::EtwMonitor> = None;
     let mut last_etw_error: Option<String> = None;
@@ -393,9 +1600,10 @@ fn run_event_loop(mut runtime: LiveRuntime, shutdown_rx: mpsc::Receiver<()>) -> 
                         last_etw_error: &mut Option<String>| {
         if runtime.monitoring_enabled() {
             if monitor.is_none() {
-                match etw::EtwMonitor::start(
+                match etw::EtwMonitor::start_with_recovery(
                     Arc::clone(&runtime.index),
                     Arc::clone(&runtime.responder),
+                    true,
                 ) {
                     Ok(m) => {
                         *monitor = Some(m);
@@ -419,41 +1627,84 @@ fn run_event_loop(mut runtime: LiveRuntime, shutdown_rx: mpsc::Receiver<()>) -> 
 
     sync_monitor(&runtime, &mut monitor, &mut last_etw_error);
     write_daemon_status(&runtime, monitor.is_some(), last_etw_error.as_deref());
+    let mut last_status_write = Instant::now();
+    let mut last_verify = Instant::now();
+    let mut prev_manifest_stamp = runtime.manifest_stamp.clone();
 
     loop {
+        if CONSOLE_SHUTDOWN_FLAG.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
         match shutdown_rx.recv_timeout(RELOAD_POLL_INTERVAL) {
             Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {
+                if CONSOLE_SHUTDOWN_FLAG.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                let ran_cmd = process_pending_decoy_commands(
+                    Path::new(DECOY_COMMANDS_DIR),
+                    &runtime.manifest_path,
+                    Path::new(DECOY_STATUS_PATH),
+                    &path_ctx,
+                );
                 runtime.reload_if_changed();
+                let manifest_changed = runtime.manifest_stamp != prev_manifest_stamp;
+                if manifest_changed || ran_cmd || last_verify.elapsed() >= DECOY_VERIFY_INTERVAL {
+                    refresh_decoy_status(&runtime.manifest_path);
+                    runtime.refresh_allowed_program_statuses();
+                    prev_manifest_stamp = runtime.manifest_stamp.clone();
+                    last_verify = Instant::now();
+                }
                 sync_monitor(&runtime, &mut monitor, &mut last_etw_error);
-                write_daemon_status(&runtime, monitor.is_some(), last_etw_error.as_deref());
+                if ran_cmd
+                    || manifest_changed
+                    || last_status_write.elapsed() >= STATUS_WRITE_INTERVAL
+                {
+                    write_daemon_status(&runtime, monitor.is_some(), last_etw_error.as_deref());
+                    last_status_write = Instant::now();
+                }
             }
         }
     }
 
     if let Some(m) = monitor {
-        let _ = m.stop();
+        eprintln!("Stopping ETW session...");
+        if let Err(err) = m.stop() {
+            tracing::warn!(%err, "failed to stop ETW session cleanly on exit");
+            eprintln!("[FYPOS WARN] Failed to stop ETW session cleanly: {err}");
+        }
     }
     let _ = fs::remove_file(DAEMON_STATUS_PATH);
     Ok(())
 }
 
 /// Headless background mode for elevated Scheduled Tasks (no stdin/console dependency).
-fn run_daemon() -> Result<()> {
+fn run_daemon(dry_run: bool) -> Result<()> {
+    let guard = SingleInstanceGuard::acquire(SINGLE_INSTANCE_MUTEX)?;
+    install_console_ctrl_handler();
+    if dry_run {
+        eprintln!(
+            "[FYPOS DRY-RUN] Logging 'would freeze' only — NO processes will be suspended or firewall-blocked."
+        );
+    }
     let runtime = LiveRuntime::load(
         PathBuf::from(CONFIG_PATH),
         PathBuf::from(DECOY_MANIFEST_PATH),
         PathBuf::from(EVENTS_LOG_PATH),
+        dry_run,
     );
     let (_shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
-    run_event_loop(runtime, shutdown_rx)
+    run_event_loop(runtime, shutdown_rx, guard)
 }
 
-fn run_console() -> Result<()> {
+fn run_console(dry_run: bool) -> Result<()> {
+    let guard = SingleInstanceGuard::acquire(SINGLE_INSTANCE_MUTEX)?;
+    install_console_ctrl_handler();
     let runtime = LiveRuntime::load(
         PathBuf::from(CONFIG_PATH),
         PathBuf::from(DECOY_MANIFEST_PATH),
         PathBuf::from(EVENTS_LOG_PATH),
+        dry_run,
     );
     let decoy_count = runtime.index.read().map(|i| i.len()).unwrap_or(0);
     let wl_status = runtime
@@ -464,9 +1715,15 @@ fn run_console() -> Result<()> {
         .map(|e| format!("ERROR ({e})"))
         .unwrap_or_else(|| "OK".to_string());
 
+    if dry_run {
+        eprintln!(
+            "[FYPOS DRY-RUN] Logging 'would freeze' only — NO processes will be suspended or firewall-blocked."
+        );
+    }
     eprintln!(
-        "FYPOS daemon starting in console mode (monitoring={}, whitelist={}, decoys={})",
+        "FYPOS daemon starting in console mode (monitoring={}, dry_run={}, whitelist={}, decoys={})",
         runtime.monitoring_enabled(),
+        dry_run,
         wl_status,
         decoy_count
     );
@@ -479,7 +1736,7 @@ fn run_console() -> Result<()> {
         let _ = shutdown_tx.send(());
     });
 
-    run_event_loop(runtime, shutdown_rx)?;
+    run_event_loop(runtime, shutdown_rx, guard)?;
     eprintln!("FYPOS daemon stopped cleanly.");
     Ok(())
 }
@@ -541,10 +1798,12 @@ fn run_service() -> Result<()> {
         ServiceControlAccept::empty(),
     ))?;
 
+    let guard = SingleInstanceGuard::acquire(SINGLE_INSTANCE_MUTEX)?;
     let runtime = LiveRuntime::load(
         PathBuf::from(CONFIG_PATH),
         PathBuf::from(DECOY_MANIFEST_PATH),
         PathBuf::from(EVENTS_LOG_PATH),
+        false,
     );
 
     status_handle.set_service_status(status(
@@ -552,7 +1811,7 @@ fn run_service() -> Result<()> {
         ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
     ))?;
 
-    let res = run_event_loop(runtime, shutdown_rx);
+    let res = run_event_loop(runtime, shutdown_rx, guard);
 
     status_handle.set_service_status(status(
         ServiceState::StopPending,
@@ -563,12 +1822,87 @@ fn run_service() -> Result<()> {
     res
 }
 
+/// Emergency recovery command (no UI required): resumes every unresolved frozen process
+/// recorded in `events.jsonl` and deletes all `"FYPOS Block ..."` outbound firewall rules.
+fn run_emergency_resume() -> Result<()> {
+    let log_store = LogStore::new(EVENTS_LOG_PATH);
+    let events = log_store.read_all().unwrap_or_default();
+    let held = fypos_core::unresolved_frozen_incidents(&events);
+    let mut resumed_count = 0usize;
+    let mut skipped_count = 0usize;
+    let mut failed_count = 0usize;
+
+    for ev in held {
+        if !fypos_core::is_process_alive_matching(ev.pid, &ev.file_path, ev.process_start_time) {
+            skipped_count += 1;
+            continue;
+        }
+        match responder::resume_process_verified(
+            ev.pid,
+            &ev.file_path,
+            ev.process_start_time,
+            &ev.decoy_touched,
+            &log_store,
+        ) {
+            Ok(_) => {
+                resumed_count += 1;
+                eprintln!("[PASS] Resumed PID {} ({})", ev.pid, ev.file_path);
+            }
+            Err(err) => {
+                failed_count += 1;
+                eprintln!(
+                    "[FAIL] Could not resume PID {} ({}): {err}",
+                    ev.pid, ev.file_path
+                );
+            }
+        }
+    }
+
+    let fw_removed = match responder::remove_all_fypos_firewall_rules() {
+        Ok(n) => {
+            eprintln!("[PASS] Removed {n} FYPOS firewall block rule(s).");
+            n
+        }
+        Err(err) => {
+            eprintln!("[FAIL] Could not remove FYPOS firewall rules: {err}");
+            0
+        }
+    };
+
+    if is_current_process_elevated() && Path::new(DATA_DIR).exists() {
+        let _ = lock_down_data_dir(DATA_DIR);
+    }
+    eprintln!(
+        "Emergency resume complete: resumed={resumed_count}, already_exited={skipped_count}, failed={failed_count}, firewall_rules_removed={fw_removed}."
+    );
+    if failed_count > 0 {
+        anyhow::bail!("{failed_count} frozen process(es) could not be resumed");
+    }
+    Ok(())
+}
+
 /// Harmless self-test helper: creates a temp decoy file, spawns `--test-fire-child` to open it,
 /// runs the responder (bypassing live ETW and without adding firewall rules), verifies
-/// suspension + JSONL logging, resumes the child, and cleans up.
+/// suspension + JSONL logging, resumes the child, persists `self_check_status.json`, and cleans up.
 fn run_test_fire() -> Result<()> {
-    eprintln!(
+    let report = run_test_fire_collect()?;
+    eprint!("{report}");
+    Ok(())
+}
+
+fn run_test_fire_collect() -> Result<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut passed_all = true;
+    let mut push = |line: String| {
+        if line.starts_with("[FAIL]") {
+            passed_all = false;
+        }
+        lines.push(line);
+    };
+
+    push(
         "[INFO] Test Fire bypasses live ETW monitoring and tests the responder pipeline directly."
+            .to_string(),
     );
     let temp_dir = std::env::temp_dir().join(format!("fypos-test-fire-{}", std::process::id()));
     fs::create_dir_all(&temp_dir)?;
@@ -581,9 +1915,9 @@ fn run_test_fire() -> Result<()> {
     let log_store = LogStore::new(&log_path);
     if let Err(err) = &wl_res {
         report_whitelist_error(&err.to_string(), &log_store, false);
-        eprintln!("[FAIL] Loaded specs/whitelist.toml: {err}");
+        push(format!("[FAIL] Loaded specs/whitelist.toml: {err}"));
     } else {
-        eprintln!("[PASS] Loaded specs/whitelist.toml");
+        push("[PASS] Loaded specs/whitelist.toml".to_string());
     }
 
     let state = Arc::new(RwLock::new(responder::RuntimeState::from_loaded(
@@ -599,7 +1933,7 @@ fn run_test_fire() -> Result<()> {
         .match_path(&decoy_path.to_string_lossy())
         .context("DecoyPathIndex failed to match temp decoy path")?
         .to_string();
-    eprintln!("[PASS] Matched temp decoy path in DecoyPathIndex");
+    push("[PASS] Matched temp decoy path in DecoyPathIndex".to_string());
 
     // Verify self-protection first.
     let self_info = responder::resolve_process_info(std::process::id());
@@ -609,9 +1943,11 @@ fn run_test_fire() -> Result<()> {
         responder::HitOutcome::AllowedWhitelisted { .. }
             | responder::HitOutcome::SkippedFailSafe { .. }
     ) {
-        eprintln!("[PASS] Self-protection gate refused to suspend fypos-daemon");
+        push("[PASS] Self-protection gate refused to suspend fypos-daemon".to_string());
     } else {
-        eprintln!("[FAIL] Self-protection gate returned unexpected outcome: {self_outcome:?}");
+        push(format!(
+            "[FAIL] Self-protection gate returned unexpected outcome: {self_outcome:?}"
+        ));
     }
 
     // Spawn harmless child that opens the decoy file and waits.
@@ -632,24 +1968,28 @@ fn run_test_fire() -> Result<()> {
         opened = ready.trim() == "OPENED";
     }
     if opened {
-        eprintln!("[PASS] Harmless child process (PID {child_pid}) opened temp decoy");
+        push(format!(
+            "[PASS] Harmless child process (PID {child_pid}) opened temp decoy"
+        ));
     } else {
-        eprintln!("[FAIL] Harmless child process (PID {child_pid}) did not signal OPENED");
+        push(format!(
+            "[FAIL] Harmless child process (PID {child_pid}) did not signal OPENED"
+        ));
     }
 
     let child_info = responder::resolve_process_info(child_pid);
     let outcome = responder.handle_decoy_hit(&child_info, &matched_id)?;
 
     if wl_ok && matches!(outcome, responder::HitOutcome::Frozen { .. }) {
-        eprintln!("[PASS] Suspended child process via NtSuspendProcess");
+        push("[PASS] Suspended child process via NtSuspendProcess".to_string());
         match responder::resume_process(child_pid) {
-            Ok(()) => eprintln!("[PASS] Resumed child process via NtResumeProcess"),
-            Err(err) => eprintln!("[FAIL] Resuming child process failed: {err}"),
+            Ok(()) => push("[PASS] Resumed child process via NtResumeProcess".to_string()),
+            Err(err) => push(format!("[FAIL] Resuming child process failed: {err}")),
         }
     } else if !wl_ok && matches!(outcome, responder::HitOutcome::SkippedFailSafe { .. }) {
-        eprintln!("[PASS] Fail-safe skipped suspension because whitelist failed to load");
+        push("[PASS] Fail-safe skipped suspension because whitelist failed to load".to_string());
     } else {
-        eprintln!("[FAIL] Unexpected responder outcome: {outcome:?}");
+        push(format!("[FAIL] Unexpected responder outcome: {outcome:?}"));
     }
 
     let _ = child.kill();
@@ -657,13 +1997,34 @@ fn run_test_fire() -> Result<()> {
 
     let events = log_store.read_all()?;
     if !events.is_empty() {
-        eprintln!("[PASS] Logged {} event(s) to temporary JSONL", events.len());
+        push(format!(
+            "[PASS] Logged {} event(s) to temporary JSONL",
+            events.len()
+        ));
     } else {
-        eprintln!("[FAIL] No event was written to temporary JSONL");
+        push("[FAIL] No event was written to temporary JSONL".to_string());
     }
 
     let _ = fs::remove_dir_all(&temp_dir);
-    Ok(())
+
+    drop(push);
+    let pass_count = lines.iter().filter(|l| l.starts_with("[PASS]")).count();
+    let fail_count = lines.iter().filter(|l| l.starts_with("[FAIL]")).count();
+    let summary = format!("{pass_count} passed, {fail_count} failed");
+    let status = SelfCheckStatus {
+        passed: passed_all && wl_ok,
+        completed_at: now_utc_iso8601(),
+        summary,
+    };
+    if let Err(err) = status.save(SELF_CHECK_STATUS_PATH) {
+        lines.push(format!(
+            "[WARN] Could not persist {SELF_CHECK_STATUS_PATH}: {err}"
+        ));
+    } else if is_current_process_elevated() {
+        let _ = lock_down_data_dir(DATA_DIR);
+    }
+
+    Ok(lines.join("\n") + "\n")
 }
 
 fn run_test_fire_child(target: &str) -> Result<()> {
@@ -696,7 +2057,7 @@ mod tests {
         initial_cfg.save(&cfg_path).unwrap();
         DecoyManifest::default().save(&manifest_path).unwrap();
 
-        let mut rt = LiveRuntime::load(cfg_path.clone(), manifest_path.clone(), log_path);
+        let mut rt = LiveRuntime::load(cfg_path.clone(), manifest_path.clone(), log_path, false);
         assert!(rt.monitoring_enabled());
         assert_eq!(rt.index.read().unwrap().len(), 0);
 
@@ -743,5 +2104,182 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].decoy_touched, "whitelist-load-error");
         let _ = fs::remove_file(&temp_log);
+    }
+
+    #[test]
+    fn hex_json_decoding_and_quarantine_filename_validation() {
+        let cfg = Config {
+            monitoring_enabled: false,
+            ..Default::default()
+        };
+        let json = serde_json::to_vec(&cfg).unwrap();
+        let hex_payload: String = json.iter().map(|b| format!("{b:02x}")).collect();
+        let decoded: Config = decode_hex_json(&hex_payload, "Config").unwrap();
+        assert_eq!(decoded, cfg);
+        assert!(decode_hex_json::<Config>("zz", "Config").is_err());
+
+        // Strict quarantine filename checks prevent path traversal.
+        assert!(validate_quarantine_filename("123_bad.exe.quarantined").is_ok());
+        assert!(validate_quarantine_filename(r"..\bad.exe.quarantined").is_err());
+        assert!(validate_quarantine_filename(r"C:\bad.exe.quarantined").is_err());
+        assert!(validate_quarantine_filename("sub/bad.exe.quarantined").is_err());
+        assert!(validate_quarantine_filename("not_quarantined.exe").is_err());
+
+        // Startup backup ID check prevents path traversal.
+        assert!(validate_startup_backup_id("1700000000_MyApp.lnk").is_ok());
+        assert!(validate_startup_backup_id(r"..\evil").is_err());
+        assert!(validate_startup_backup_id("a/b").is_err());
+    }
+
+    #[test]
+    fn verified_temp_json_rejects_swapped_file_and_checks_ui_event_types() {
+        let dir = std::env::temp_dir().join(format!("fypos-verify-json-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let tmp = dir.join("manifest.json");
+        let bytes = serde_json::to_vec(&DecoyManifest::default()).unwrap();
+        let good_sha = sha256_hex(&bytes);
+        fs::write(&tmp, &bytes).unwrap();
+
+        // Tamper with file after digest was computed -> must fail.
+        let tampered = b"{\"files\":{\"evil\":{\"decoy_id\":\"x\",\"role\":\"x\",\"path\":\"x\",\"sha256\":\"x\",\"planted_at\":\"x\"}}}";
+        fs::write(&tmp, tampered).unwrap();
+        assert!(
+            read_verified_temp_json::<DecoyManifest>(&tmp, &good_sha, "DecoyManifest").is_err()
+        );
+
+        // Exact matching bytes succeed.
+        fs::write(&tmp, &bytes).unwrap();
+        assert!(read_verified_temp_json::<DecoyManifest>(&tmp, &good_sha, "DecoyManifest").is_ok());
+
+        // --append-event-hex allows ONLY EventAction::Trusted with valid absolute path + SHA-256.
+        let base_event = EventRecord {
+            timestamp: "2026-12-26T05:30:00Z".to_string(),
+            file_path: r"C:\Tools\reader.exe".to_string(),
+            sha256: Some("aa".repeat(32)),
+            parent_process: None,
+            command_line: None,
+            decoy_touched: "home-passwords".to_string(),
+            action: EventAction::Trusted,
+            pid: 1234,
+            process_start_time: Some(500),
+            process_name: "reader.exe".to_string(),
+        };
+        assert!(validate_ui_appended_event(&base_event).is_ok());
+        for bad in [
+            EventAction::Frozen,
+            EventAction::Quarantined,
+            EventAction::Resumed,
+            EventAction::AllowedWhitelisted,
+            EventAction::Logged,
+        ] {
+            let mut ev = base_event.clone();
+            ev.action = bad;
+            assert!(validate_ui_appended_event(&ev).is_err());
+        }
+        let mut no_hash = base_event.clone();
+        no_hash.sha256 = None;
+        assert!(validate_ui_appended_event(&no_hash).is_err());
+
+        // Quarantine restore requires daemon metadata and never overwrites existing file.
+        let qfile = dir.join("aaa_sample.exe.quarantined");
+        let qbytes = b"sample-exe-bytes";
+        fs::write(&qfile, qbytes).unwrap();
+        assert!(restore_quarantine_from_metadata(&qfile).is_err());
+
+        let orig = dir.join("restored_sample.exe");
+        let meta = QuarantineMetadata {
+            original_path: orig.to_string_lossy().to_string(),
+            sha256: Some(sha256_hex(qbytes)),
+            quarantined_at: "2026-12-26T05:30:00Z".to_string(),
+            pid: 1234,
+            decoy_touched: "home-passwords".to_string(),
+        };
+        meta.save(quarantine_meta_path(&qfile)).unwrap();
+
+        // Existing file blocks overwrite.
+        fs::write(&orig, b"EXISTING").unwrap();
+        assert!(restore_quarantine_from_metadata(&qfile).is_err());
+        assert_eq!(fs::read(&orig).unwrap(), b"EXISTING");
+
+        // Removing existing file lets restore succeed and cleans up sidecar.
+        fs::remove_file(&orig).unwrap();
+        assert_eq!(restore_quarantine_from_metadata(&qfile).unwrap(), orig);
+        assert_eq!(fs::read(&orig).unwrap(), qbytes);
+        assert!(!qfile.exists());
+        assert!(!quarantine_meta_path(&qfile).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn always_allow_state_verifies_hash_and_rolls_back_on_log_failure() {
+        let dir = std::env::temp_dir().join(format!("fypos-always-allow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let exe = dir.join("reader.exe");
+        let exe_bytes = b"trusted-reader-binary";
+        fs::write(&exe, exe_bytes).unwrap();
+        let good_sha = sha256_hex(exe_bytes);
+
+        let cfg_path = dir.join("config.toml");
+        let initial_cfg = Config::default();
+        initial_cfg.save(&cfg_path).unwrap();
+
+        // 1. Hash mismatch aborts without modifying config.toml or events.jsonl.
+        let bad_log = LogStore::new(dir.join("events.jsonl"));
+        let bad_req = AlwaysAllowRequest {
+            exe_path: exe.to_string_lossy().to_string(),
+            sha256: "ff".repeat(32),
+            decoy_touched: "home-passwords".to_string(),
+            pid: 100,
+            process_start_time: Some(200),
+            process_name: "reader.exe".to_string(),
+            resume_live: false,
+        };
+        assert!(apply_always_allow_state(&bad_req, &cfg_path, &bad_log).is_err());
+        assert!(Config::load(&cfg_path).unwrap().allowed_programs.is_empty());
+
+        // 2. If appending the Trusted event fails (log path is a directory), config.toml rolls back.
+        let dir_as_log = dir.join("events_is_dir");
+        fs::create_dir_all(&dir_as_log).unwrap();
+        let good_req = AlwaysAllowRequest {
+            sha256: good_sha.clone(),
+            ..bad_req
+        };
+        assert!(
+            apply_always_allow_state(&good_req, &cfg_path, &LogStore::new(&dir_as_log)).is_err()
+        );
+        assert!(
+            Config::load(&cfg_path).unwrap().allowed_programs.is_empty(),
+            "config.toml must roll back when events.jsonl append fails"
+        );
+
+        // 3. Valid request updates both config.toml and events.jsonl atomically and records added_at.
+        apply_always_allow_state(&good_req, &cfg_path, &bad_log).unwrap();
+        let loaded = Config::load(&cfg_path).unwrap();
+        assert_eq!(loaded.allowed_programs.len(), 1);
+        assert_eq!(loaded.allowed_programs[0].sha256, good_sha);
+        assert!(loaded.allowed_programs[0].added_at.is_some());
+        let events = bad_log.read_all().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].action, EventAction::Trusted);
+
+        // 4. verify_allowed_programs reports Ok, Changed, and Missing accurately.
+        let statuses = verify_allowed_programs(&loaded.allowed_programs);
+        let key = normalize_exe_path(&exe.to_string_lossy());
+        assert_eq!(statuses.get(&key), Some(&AllowedProgramFileStatus::Ok));
+
+        fs::write(&exe, b"updated-reader-binary").unwrap();
+        let changed = verify_allowed_programs(&loaded.allowed_programs);
+        assert_eq!(changed.get(&key), Some(&AllowedProgramFileStatus::Changed));
+
+        fs::remove_file(&exe).unwrap();
+        let missing = verify_allowed_programs(&loaded.allowed_programs);
+        assert_eq!(missing.get(&key), Some(&AllowedProgramFileStatus::Missing));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

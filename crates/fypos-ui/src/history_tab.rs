@@ -3,19 +3,19 @@
 
 use eframe::egui::{self, RichText, ScrollArea};
 use fypos_core::{
-    event_incident_key, format_utc_iso_as_local, is_process_alive_matching, now_utc_iso8601,
-    unresolved_frozen_incidents, verify_authenticode, Config, EventAction, EventRecord, LogStore,
-    EVENTS_LOG_PATH, QUARANTINE_DIR,
+    can_always_allow_event, collapse_duplicate_events, event_display_program_label,
+    format_utc_iso_as_local, is_process_alive_matching, quarantine_meta_path,
+    unresolved_frozen_event_indices, verify_authenticode, AlwaysAllowRequest, Config, EventAction,
+    EventRecord, LogStore, QuarantineMetadata, EVENTS_LOG_PATH, QUARANTINE_DIR,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::icons::IconCache;
 use crate::theme::{
-    badge, card_frame, detect_daemon_exe_path, display_name_for_decoy, BAD_BG, BAD_FG, NEUTRAL_BG,
-    NEUTRAL_FG, OK_BG, OK_FG, TEXT_MUTED, WARN_BG, WARN_FG,
+    badge, card_frame, confirm_dialog_with_detail, display_name_for_decoy, ConfirmAction, BAD_BG,
+    BAD_FG, NEUTRAL_BG, NEUTRAL_FG, OK_BG, OK_FG, TEXT_MUTED, WARN_BG, WARN_FG,
 };
 
 #[derive(Debug, Clone)]
@@ -28,7 +28,9 @@ struct QuarantinedFile {
 
 pub struct HistoryTab {
     events: Vec<EventRecord>,
-    unresolved_live_keys: HashSet<String>,
+    /// Indices into `self.events` (newest-first) that represent the single latest
+    /// unresolved live `Frozen` entry for each process incident.
+    unresolved_live_indices: HashSet<usize>,
     signature_cache: HashMap<String, bool>,
     quarantine_files: Vec<QuarantinedFile>,
     confirm_delete: Option<PathBuf>,
@@ -42,7 +44,7 @@ impl HistoryTab {
     pub fn new() -> Self {
         let mut this = Self {
             events: Vec::new(),
-            unresolved_live_keys: HashSet::new(),
+            unresolved_live_indices: HashSet::new(),
             signature_cache: HashMap::new(),
             quarantine_files: Vec::new(),
             confirm_delete: None,
@@ -58,11 +60,16 @@ impl HistoryTab {
     pub fn refresh(&mut self) {
         let store = LogStore::new(EVENTS_LOG_PATH);
         let chron_events = store.read_all().unwrap_or_default();
-        let unresolved_live_keys: HashSet<String> = unresolved_frozen_incidents(&chron_events)
-            .into_iter()
-            .filter(|ev| is_process_alive_matching(ev.pid, &ev.file_path, ev.process_start_time))
-            .map(|ev| event_incident_key(&ev))
-            .collect();
+        let total = chron_events.len();
+        let unresolved_live_indices: HashSet<usize> =
+            unresolved_frozen_event_indices(&chron_events)
+                .into_iter()
+                .filter(|&idx| {
+                    let ev = &chron_events[idx];
+                    is_process_alive_matching(ev.pid, &ev.file_path, ev.process_start_time)
+                })
+                .map(|chron_idx| total - 1 - chron_idx)
+                .collect();
         let mut events = chron_events;
         events.reverse(); // Newest first.
 
@@ -74,15 +81,6 @@ impl HistoryTab {
                     self.signature_cache
                         .insert(ev.file_path.clone(), sig.is_valid);
                 }
-            }
-        }
-
-        let mut original_map: HashMap<String, String> = HashMap::new();
-        for ev in &events {
-            if let Some(base) = Path::new(&ev.file_path).file_name() {
-                original_map
-                    .entry(base.to_string_lossy().to_ascii_lowercase())
-                    .or_insert_with(|| ev.file_path.clone());
             }
         }
 
@@ -100,9 +98,10 @@ impl HistoryTab {
                     .map(|(_, rest)| rest.to_string())
                     .unwrap_or_else(|| stripped.to_string());
                 let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                let original_path = original_map
-                    .get(&display_name.to_ascii_lowercase())
-                    .cloned();
+                // Only trust the daemon-recorded sidecar metadata for restore destination.
+                let original_path = QuarantineMetadata::load(quarantine_meta_path(&path))
+                    .ok()
+                    .map(|m| m.original_path);
 
                 qfiles.push(QuarantinedFile {
                     quarantined_path: path,
@@ -114,7 +113,7 @@ impl HistoryTab {
         }
 
         self.events = events;
-        self.unresolved_live_keys = unresolved_live_keys;
+        self.unresolved_live_indices = unresolved_live_indices;
         self.quarantine_files = qfiles;
     }
 
@@ -123,7 +122,7 @@ impl HistoryTab {
         ui: &mut egui::Ui,
         config: &mut Config,
         icons: &mut IconCache,
-        save_config: &mut bool,
+        reload_config: &mut bool,
     ) {
         ui.horizontal_wrapped(|ui| {
             ui.heading("History & Quarantine");
@@ -207,11 +206,14 @@ impl HistoryTab {
                             .button(RichText::new("Confirm Always allow").color(OK_FG))
                             .clicked()
                     {
+                        let is_live_held = self.events.iter().enumerate().any(|(i, e)| {
+                            e == &target && self.unresolved_live_indices.contains(&i)
+                        });
                         self.always_allow_event(
                             &target,
                             hash_preview.as_deref(),
-                            config,
-                            save_config,
+                            is_live_held,
+                            reload_config,
                         );
                         self.confirm_trust = None;
                     }
@@ -254,15 +256,11 @@ impl HistoryTab {
                         return;
                     }
 
-                    for (idx, ev) in self.events.iter().enumerate() {
-                        let proc_label = if ev.process_name.is_empty() {
-                            Path::new(&ev.file_path)
-                                .file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_else(|| ev.file_path.clone())
-                        } else {
-                            ev.process_name.clone()
-                        };
+                    let display_events = collapse_duplicate_events(&self.events);
+                    for (idx, display) in display_events.iter().enumerate() {
+                        let ev = &display.event;
+                        let repeat_count = display.repeat_count;
+                        let proc_label = event_display_program_label(ev);
                         let decoy_label = display_name_for_decoy(&ev.decoy_touched);
                         let plain_line = format!("{proc_label} opened {decoy_label}");
                         let path_lower = ev.file_path.to_ascii_lowercase();
@@ -276,12 +274,20 @@ impl HistoryTab {
                             .as_deref()
                             .is_some_and(|p| p.contains("changed since it was allowed"));
                         let is_live_held =
-                            self.unresolved_live_keys.contains(&event_incident_key(ev));
+                            self.unresolved_live_indices.contains(&display.orig_index);
                         let local_time = format_utc_iso_as_local(&ev.timestamp);
 
-                        ui.horizontal_wrapped(|ui| {
+                        crate::theme::row_centered_wrapped(ui, |ui| {
                             icons.show(ui, &ev.decoy_touched, None, TEXT_MUTED);
                             ui.label(RichText::new(&plain_line).strong());
+                            if repeat_count > 1 {
+                                badge(
+                                    ui,
+                                    &format!("x{repeat_count}"),
+                                    NEUTRAL_FG,
+                                    NEUTRAL_BG,
+                                );
+                            }
                             match ev.action {
                                 EventAction::Frozen if is_live_held => {
                                     badge(ui, "frozen", BAD_FG, BAD_BG)
@@ -325,6 +331,8 @@ impl HistoryTab {
                         }
 
                         // Action buttons for actionable events.
+                        let allow_eligible =
+                            can_always_allow_event(ev) && (!already_allowed || hash_changed_note);
                         if matches!(ev.action, EventAction::Frozen | EventAction::Logged)
                             && ev.decoy_touched != "whitelist-load-error"
                         {
@@ -346,7 +354,7 @@ impl HistoryTab {
                                         quarantine_req = Some(ev.clone());
                                     }
                                 }
-                                if (!already_allowed || hash_changed_note)
+                                if allow_eligible
                                     && ui
                                         .button("Always allow")
                                         .on_hover_text(
@@ -359,11 +367,21 @@ impl HistoryTab {
                             });
                         }
 
-                        // Technical details collapsed by default.
+                        // Technical details collapsed by default, with a stable per-event ID
+                        // so open details stay pinned to the same event during live reloads.
+                        let _ = idx;
                         egui::CollapsingHeader::new(
                             RichText::new(format!("Details ({local_time})")).color(TEXT_MUTED),
                         )
-                        .id_salt(("event_details", idx))
+                        .id_salt((
+                            "event_details",
+                            &ev.timestamp,
+                            ev.pid,
+                            ev.process_start_time,
+                            &ev.decoy_touched,
+                            ev.action as u8,
+                            &ev.file_path,
+                        ))
                         .default_open(false)
                         .show(ui, |ui| {
                             ui.label(
@@ -430,8 +448,6 @@ impl HistoryTab {
                     for qf in &self.quarantine_files {
                         let confirming_delete =
                             self.confirm_delete.as_deref() == Some(qf.quarantined_path.as_path());
-                        let confirming_restore =
-                            self.confirm_restore.as_deref() == Some(qf.quarantined_path.as_path());
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(&qf.display_name).strong());
                             ui.label(
@@ -454,17 +470,6 @@ impl HistoryTab {
                                             self.confirm_delete = None;
                                         }
                                         ui.label(RichText::new("Permanent!").color(BAD_FG));
-                                    } else if confirming_restore {
-                                        if ui
-                                            .button(RichText::new("Confirm Restore").color(WARN_FG))
-                                            .clicked()
-                                        {
-                                            restore_req = Some(qf.clone());
-                                            self.confirm_restore = None;
-                                        }
-                                        if ui.button("Cancel").clicked() {
-                                            self.confirm_restore = None;
-                                        }
                                     } else {
                                         if ui
                                             .button(RichText::new("Delete for good").color(BAD_FG))
@@ -473,7 +478,9 @@ impl HistoryTab {
                                             self.confirm_restore = None;
                                             self.confirm_delete = Some(qf.quarantined_path.clone());
                                         }
-                                        if ui.button("Restore").clicked() {
+                                        if qf.original_path.is_some()
+                                            && ui.button("Restore").clicked()
+                                        {
                                             self.confirm_delete = None;
                                             self.confirm_restore =
                                                 Some(qf.quarantined_path.clone());
@@ -482,17 +489,12 @@ impl HistoryTab {
                                 },
                             );
                         });
-                        if confirming_restore {
-                            let target_label = qf
-                                .original_path
-                                .as_deref()
-                                .unwrap_or("choose destination folder on confirm");
+                        if qf.original_path.is_none() {
                             ui.label(
-                                RichText::new(format!(
-                                    "Restore '{}' to: {target_label}",
-                                    qf.display_name
-                                ))
-                                .color(WARN_FG),
+                                RichText::new(
+                                    "Cannot restore: original path was not recorded by the daemon.",
+                                )
+                                .color(TEXT_MUTED),
                             );
                         }
                         ui.separator();
@@ -526,11 +528,41 @@ impl HistoryTab {
                 "Quarantine",
             );
         }
+        if let Some(target_path) = self.confirm_restore.clone() {
+            if let Some(qf) = self
+                .quarantine_files
+                .iter()
+                .find(|q| q.quarantined_path == target_path)
+                .cloned()
+            {
+                let dest_detail = qf.original_path.as_deref().unwrap_or("unavailable");
+                match confirm_dialog_with_detail(
+                    ui.ctx(),
+                    "confirm_restore_quarantine",
+                    &format!("Restore {}?", qf.display_name),
+                    "FYPOS will move this file back to its recorded original path (existing files are never overwritten).",
+                    Some(dest_detail),
+                    "Restore",
+                ) {
+                    ConfirmAction::Confirm => {
+                        restore_req = Some(qf);
+                        self.confirm_restore = None;
+                    }
+                    ConfirmAction::Cancel => {
+                        self.confirm_restore = None;
+                    }
+                    ConfirmAction::None => {}
+                }
+            } else {
+                self.confirm_restore = None;
+            }
+        }
+
         if let Some(qf) = restore_req {
             self.restore_file(&qf);
         }
         if let Some(path) = delete_exec {
-            match fs::remove_file(&path) {
+            match crate::elevated::delete_quarantine_elevated(&path) {
                 Ok(()) => {
                     self.status_message = Some(format!("Permanently deleted {}", path.display()));
                 }
@@ -547,107 +579,65 @@ impl HistoryTab {
         &mut self,
         ev: &EventRecord,
         sha256: Option<&str>,
-        config: &mut Config,
-        save_config: &mut bool,
+        is_live_held: bool,
+        reload_config: &mut bool,
     ) {
         let Some(hash) = sha256 else {
             self.status_message =
                 Some("Always allow aborted: could not compute SHA-256 for executable.".to_string());
             return;
         };
-        config.allow_program(ev.file_path.clone(), hash);
-        *save_config = true;
-
-        let is_live_held = self.unresolved_live_keys.contains(&event_incident_key(ev));
-        if is_live_held && ev.pid > 0 {
-            let start_arg = ev.process_start_time.unwrap_or(0).to_string();
-            self.run_daemon_action(
-                &[
-                    "--allow-once",
-                    &ev.pid.to_string(),
-                    &ev.file_path,
-                    &start_arg,
-                    &ev.decoy_touched,
-                ],
-                "Always allow (resume)",
-            );
-        } else {
-            self.run_daemon_action(&["--unblock-exe", &ev.file_path], "Remove firewall block");
-        }
-
-        let store = LogStore::new(EVENTS_LOG_PATH);
-        let trust_record = EventRecord {
-            timestamp: now_utc_iso8601(),
-            file_path: ev.file_path.clone(),
-            sha256: Some(hash.to_string()),
-            parent_process: None,
-            command_line: None,
+        let req = AlwaysAllowRequest {
+            exe_path: ev.file_path.clone(),
+            sha256: hash.to_string(),
             decoy_touched: ev.decoy_touched.clone(),
-            action: EventAction::Trusted,
             pid: ev.pid,
             process_start_time: ev.process_start_time,
             process_name: ev.process_name.clone(),
+            resume_live: is_live_held && ev.pid > 0,
         };
-        let _ = store.append(&trust_record);
-        self.status_message = Some(format!(
-            "Always allowed '{}' (path + SHA-256). If it updates, allow it again.",
-            ev.file_path
-        ));
+        match crate::elevated::always_allow_elevated(&req) {
+            Ok(()) => {
+                *reload_config = true;
+                self.status_message = Some(format!(
+                    "Always allowed '{}' (path + SHA-256). If it updates, allow it again.",
+                    ev.file_path
+                ));
+            }
+            Err(err) => {
+                self.status_message = Some(format!(
+                    "Always allow failed (no partial changes applied): {err:#}"
+                ));
+            }
+        }
         self.refresh();
     }
 
     fn run_daemon_action(&mut self, args: &[&str], label: &str) {
-        let Some(exe) = detect_daemon_exe_path() else {
-            self.status_message = Some(format!(
-                "{label} failed: could not locate fypos-daemon.exe next to UI or in target\\debug."
-            ));
-            return;
-        };
-        match Command::new(&exe).args(args).output() {
-            Ok(out) if out.status.success() => {
-                let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                self.status_message = Some(if msg.is_empty() {
-                    format!("{label} succeeded.")
-                } else {
-                    msg
-                });
-            }
-            Ok(out) => {
-                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                self.status_message = Some(format!("{label} failed ({}): {err}", out.status));
+        match crate::elevated::run_daemon_elevated(args, true) {
+            Ok(()) => {
+                self.status_message = Some(format!("{label} succeeded."));
             }
             Err(err) => {
-                self.status_message = Some(format!("{label} failed to invoke daemon: {err}"));
+                self.status_message = Some(format!("{label} failed: {err:#}"));
             }
         }
         self.refresh();
     }
 
     fn restore_file(&mut self, qf: &QuarantinedFile) {
-        let dest = if let Some(orig) = &qf.original_path {
-            PathBuf::from(orig)
-        } else if let Some(chosen) = rfd::FileDialog::new()
-            .set_file_name(&qf.display_name)
-            .save_file()
-        {
-            chosen
-        } else {
+        let Some(orig) = &qf.original_path else {
+            self.status_message =
+                Some("Restore refused: original path was not recorded by the daemon.".to_string());
             return;
         };
 
-        if let Some(parent) = dest.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let moved = fs::rename(&qf.quarantined_path, &dest).or_else(|_| {
-            fs::copy(&qf.quarantined_path, &dest)?;
-            fs::remove_file(&qf.quarantined_path)
-        });
-        match moved {
+        match crate::elevated::restore_quarantine_elevated(&qf.quarantined_path) {
             Ok(()) => {
-                self.status_message = Some(format!("Restored to {}", dest.display()));
+                self.status_message = Some(format!("Restored to {orig}"));
             }
             Err(err) => {
-                self.status_message = Some(format!("Restore failed: {err}"));
+                self.status_message = Some(format!("Restore failed: {err:#}"));
             }
         }
         self.refresh();

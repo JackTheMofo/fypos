@@ -11,6 +11,78 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::EVENTS_LOG_PATH;
 
+/// Request payload for atomic single-UAC "Always allow" execution in `fypos-daemon`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlwaysAllowRequest {
+    pub exe_path: String,
+    pub sha256: String,
+    pub decoy_touched: String,
+    pub pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<u64>,
+    #[serde(default)]
+    pub process_name: String,
+    /// When true, verify and fully resume `pid` before saving config and logging `Trusted`.
+    #[serde(default)]
+    pub resume_live: bool,
+}
+
+/// Daemon-recorded metadata sidecar written beside each `.quarantined` file inside
+/// the admin-only `C:\ProgramData\FYPOS\quarantine\` folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantineMetadata {
+    pub original_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    pub quarantined_at: String,
+    pub pid: u32,
+    pub decoy_touched: String,
+}
+
+impl QuarantineMetadata {
+    pub fn load(meta_path: impl AsRef<Path>) -> Result<Self> {
+        let path = meta_path.as_ref();
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("failed to read quarantine metadata {}", path.display()))?;
+        serde_json::from_str(&raw)
+            .with_context(|| format!("failed to parse quarantine metadata {}", path.display()))
+    }
+
+    pub fn save(&self, meta_path: impl AsRef<Path>) -> Result<()> {
+        let path = meta_path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).with_context(|| {
+                    format!("failed to create quarantine dir {}", parent.display())
+                })?;
+            }
+        }
+        let raw = serde_json::to_string_pretty(self)
+            .context("failed to serialize quarantine metadata")?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, &raw).with_context(|| {
+            format!("failed to write temp quarantine metadata {}", tmp.display())
+        })?;
+        if fs::rename(&tmp, path).is_err() {
+            fs::write(path, &raw).with_context(|| {
+                format!("failed to write quarantine metadata {}", path.display())
+            })?;
+            let _ = fs::remove_file(&tmp);
+        }
+        Ok(())
+    }
+}
+
+/// Return the metadata sidecar path (`<file>.quarantined.meta.json`) for a quarantined file.
+pub fn quarantine_meta_path(quarantined_path: &Path) -> PathBuf {
+    let mut name = quarantined_path
+        .file_name()
+        .unwrap_or_default()
+        .to_os_string();
+    name.push(".meta.json");
+    quarantined_path.with_file_name(name)
+}
+
 /// Action taken by the daemon or user for a decoy event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -66,15 +138,17 @@ pub fn event_incident_key(ev: &EventRecord) -> String {
     }
 }
 
-/// Collapse `events.jsonl` into per-process status, returning the latest event for each
-/// process incident whose current state is still `EventAction::Frozen`.
+/// Return the chronological indices of the **latest** event for each process incident
+/// whose current state is still `EventAction::Frozen`.
 ///
-/// Any subsequent `Resumed`, `Quarantined`, or `Trusted` event clears the incident.
-pub fn unresolved_frozen_incidents(events: &[EventRecord]) -> Vec<EventRecord> {
-    let mut latest_by_key: BTreeMap<String, EventRecord> = BTreeMap::new();
+/// Any subsequent `Resumed`, `Quarantined`, or `Trusted` event resolves the incident;
+/// if the same process is frozen again after `Allow once`, only the **newest** `Frozen`
+/// entry index is returned.
+pub fn unresolved_frozen_event_indices(events: &[EventRecord]) -> Vec<usize> {
+    let mut latest_by_key: BTreeMap<String, (usize, &EventRecord)> = BTreeMap::new();
     let mut legacy_key_map: BTreeMap<(u32, String), String> = BTreeMap::new();
 
-    for ev in events {
+    for (idx, ev) in events.iter().enumerate() {
         if ev.pid == 0 || ev.decoy_touched == "whitelist-load-error" {
             continue;
         }
@@ -88,13 +162,135 @@ pub fn unresolved_frozen_incidents(events: &[EventRecord]) -> Vec<EventRecord> {
         } else {
             event_incident_key(ev)
         };
-        latest_by_key.insert(key, ev.clone());
+        latest_by_key.insert(key, (idx, ev));
     }
 
     latest_by_key
         .into_values()
-        .filter(|ev| ev.action == EventAction::Frozen)
+        .filter(|(_, ev)| ev.action == EventAction::Frozen)
+        .map(|(idx, _)| idx)
         .collect()
+}
+
+/// Collapse `events.jsonl` into per-process status, returning the latest event for each
+/// process incident whose current state is still `EventAction::Frozen`.
+///
+/// Any subsequent `Resumed`, `Quarantined`, or `Trusted` event clears the incident.
+pub fn unresolved_frozen_incidents(events: &[EventRecord]) -> Vec<EventRecord> {
+    unresolved_frozen_event_indices(events)
+        .into_iter()
+        .map(|idx| events[idx].clone())
+        .collect()
+}
+
+/// A display row for Activity/History after deduplicating repeated unidentified entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayEvent {
+    pub event: EventRecord,
+    pub repeat_count: usize,
+    /// Original index inside the input `events_newest_first` slice.
+    pub orig_index: usize,
+}
+
+/// Return `true` when `path` resembles an absolute Windows path (drive letter or UNC).
+pub fn looks_like_absolute_windows_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.starts_with(r"\\") {
+        return trimmed.len() > 3;
+    }
+    let bytes = trimmed.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+/// Return `true` if `hash` is a valid 64-character hexadecimal SHA-256 digest.
+pub fn is_valid_sha256_hex(hash: &str) -> bool {
+    let h = hash.trim();
+    h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Return `true` when an event does not identify a concrete executable path and name.
+pub fn is_unidentified_event(ev: &EventRecord) -> bool {
+    if ev.decoy_touched == "whitelist-load-error" {
+        return false;
+    }
+    let name_trimmed = ev.process_name.trim();
+    let name_lower = name_trimmed.to_ascii_lowercase();
+    let bad_name = name_trimmed.is_empty()
+        || name_lower == "unknown"
+        || name_lower.starts_with("unknown program")
+        || name_lower.starts_with("<unknown");
+    let bad_path = !looks_like_absolute_windows_path(&ev.file_path);
+    bad_name || bad_path
+}
+
+/// User-facing program label for an event record.
+///
+/// Unidentified processes are formatted as `"Unknown program (PID n)"` (or
+/// `"Unknown program"` if `pid == 0`).
+pub fn event_display_program_label(ev: &EventRecord) -> String {
+    if is_unidentified_event(ev) {
+        if ev.pid > 0 {
+            return format!("Unknown program (PID {})", ev.pid);
+        }
+        return "Unknown program".to_string();
+    }
+    if !ev.process_name.trim().is_empty() {
+        return ev.process_name.trim().to_string();
+    }
+    Path::new(&ev.file_path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| ev.file_path.clone())
+}
+
+/// Return `true` only when an event carries BOTH a concrete absolute executable path
+/// AND a valid SHA-256 digest, making it eligible for "Always allow".
+pub fn can_always_allow_event(ev: &EventRecord) -> bool {
+    if ev.decoy_touched == "whitelist-load-error" || is_unidentified_event(ev) {
+        return false;
+    }
+    ev.sha256.as_deref().is_some_and(is_valid_sha256_hex)
+}
+
+/// Deduplicate repeated unidentified-process entries (keeping the newest record and count)
+/// while preserving distinct identified events in their original newest-first order.
+pub fn collapse_duplicate_events(events_newest_first: &[EventRecord]) -> Vec<DisplayEvent> {
+    let mut out: Vec<DisplayEvent> = Vec::with_capacity(events_newest_first.len());
+    let mut seen_unknown: BTreeMap<(u32, Option<u64>, String, u8), usize> = BTreeMap::new();
+
+    for (orig_index, ev) in events_newest_first.iter().enumerate() {
+        if is_unidentified_event(ev) {
+            let action_code = match ev.action {
+                EventAction::Logged => 0,
+                EventAction::AllowedWhitelisted => 1,
+                EventAction::Frozen => 2,
+                EventAction::Quarantined => 3,
+                EventAction::Resumed => 4,
+                EventAction::Trusted => 5,
+            };
+            let key = (
+                ev.pid,
+                ev.process_start_time,
+                ev.decoy_touched.to_ascii_lowercase(),
+                action_code,
+            );
+            if let Some(&idx) = seen_unknown.get(&key) {
+                out[idx].repeat_count += 1;
+                continue;
+            }
+            seen_unknown.insert(key, out.len());
+        }
+        out.push(DisplayEvent {
+            event: ev.clone(),
+            repeat_count: 1,
+            orig_index,
+        });
+    }
+
+    out
 }
 
 /// Check whether `pid` is still alive and belongs to the same executable (and start time if known).

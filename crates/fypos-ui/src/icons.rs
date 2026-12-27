@@ -11,8 +11,8 @@ use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform,
 };
 
-pub const ICON_DISPLAY_PX: f32 = 20.0_f32;
-const RASTER_PX: u32 = 40; // 2x supersampled for crisp anti-aliasing
+pub const ICON_DISPLAY_PX: f32 = 24.0_f32;
+const RASTER_PX: u32 = 48; // 2x supersampled for crisp anti-aliasing at 100% and 150% DPI
 
 struct SvgAsset {
     svg: &'static str,
@@ -119,7 +119,7 @@ pub struct IconCache {
 }
 
 impl IconCache {
-    /// Draw a 20x20 decoy icon tinted in `tint`.
+    /// Draw a centered 24x24 decoy icon inside a fixed equal-width slot, tinted in `tint`.
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -127,9 +127,40 @@ impl IconCache {
         category: Option<&str>,
         tint: Color32,
     ) {
+        let (slot_rect, _) =
+            ui.allocate_exact_size(Vec2::splat(ICON_DISPLAY_PX), egui::Sense::hover());
+        self.paint_centered(ui, slot_rect.center(), decoy_id, category, tint);
+    }
+
+    /// Paint a 24x24 decoy icon centered at exact logical point `center`.
+    pub fn paint_centered(
+        &mut self,
+        ui: &mut egui::Ui,
+        center: egui::Pos2,
+        decoy_id: &str,
+        category: Option<&str>,
+        tint: Color32,
+    ) {
         let name = icon_name_for_decoy(decoy_id, category);
+        self.paint_icon_name(ui, center, name, tint);
+    }
+
+    /// Paint a named 24x24 embedded outline icon centered at exact logical point `center`.
+    pub fn paint_icon_name(
+        &mut self,
+        ui: &mut egui::Ui,
+        center: egui::Pos2,
+        name: &'static str,
+        tint: Color32,
+    ) {
         let tex = self.get_or_load(ui.ctx(), name);
-        ui.add(egui::Image::new((tex.id(), Vec2::splat(ICON_DISPLAY_PX))).tint(tint));
+        let icon_rect = egui::Rect::from_center_size(center, Vec2::splat(ICON_DISPLAY_PX));
+        ui.painter().image(
+            tex.id(),
+            icon_rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            tint,
+        );
     }
 
     fn get_or_load(&mut self, ctx: &egui::Context, name: &'static str) -> &TextureHandle {
@@ -724,7 +755,7 @@ mod tests {
                     }
                 }
                 assert!(
-                    min_x < 10 && max_x > 30,
+                    min_x < (RASTER_PX / 4) && max_x > (RASTER_PX * 3 / 4),
                     "brave icon unexpectedly clipped: min_x={min_x}, max_x={max_x}"
                 );
             }

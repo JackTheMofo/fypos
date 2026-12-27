@@ -11,8 +11,9 @@
 use anyhow::{anyhow, bail, Context, Result};
 use fypos_core::{
     check_allowed_program, get_process_start_time, is_process_alive_matching, now_utc_iso8601,
-    sha256_file, verify_authenticode, AllowCheck, AllowedProgram, EventAction, EventRecord,
-    LogStore, PathContext, WhitelistSpec, QUARANTINE_DIR,
+    quarantine_meta_path, sha256_file, verify_authenticode, AllowCheck, AllowedProgram,
+    EventAction, EventRecord, LogStore, PathContext, QuarantineMetadata, SignatureKind,
+    WhitelistSpec, QUARANTINE_DIR,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -75,6 +76,9 @@ pub struct ProcessInfo {
     pub command_line: Option<String>,
     /// Optional Authenticode signer name, when verified.
     pub signer: Option<String>,
+    /// Non-`None` when signature verification could not run due to an operational error
+    /// (distinct from an unsigned or bad/tampered signature).
+    pub signature_error: Option<String>,
 }
 
 /// Resolve executable path, parent PID/name, and command line for a PID.
@@ -138,6 +142,8 @@ pub fn resolve_process_info(pid: u32) -> ProcessInfo {
         let sig = verify_authenticode(Path::new(&exe_path));
         if sig.is_valid {
             info.signer = sig.signer;
+        } else if sig.kind == SignatureKind::Error {
+            info.signature_error = sig.error;
         }
         info.exe_path = Some(exe_path);
     }
@@ -264,13 +270,71 @@ pub enum SafetyDecision {
     Actionable,
 }
 
+/// Tier C: Legitimate Windows binaries commonly abused by infostealers / LOLBins.
+/// NEVER trusted by default whitelist rules (only bypassed by explicit user "Always allow"
+/// pinned to path + SHA-256).
+const TIER_C_ABUSED_EXES: &[&str] = &[
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "wscript.exe",
+    "cscript.exe",
+    "mshta.exe",
+    "rundll32.exe",
+    "regsvr32.exe",
+    "certutil.exe",
+    "robocopy.exe",
+    "curl.exe",
+];
+
+fn has_matching_signer(signer: Option<&str>, expected_substring: &str) -> bool {
+    let expected = expected_substring.trim().to_ascii_lowercase();
+    if expected.is_empty() {
+        return false;
+    }
+    signer
+        .map(|s| s.to_ascii_lowercase().contains(&expected))
+        .unwrap_or(false)
+}
+
 /// Evaluate whether a process may be frozen, strictly honoring `specs/whitelist.toml`.
+///
+/// Never trusts by filename alone: every Tier A/B rule requires BOTH the expected protected
+/// path AND a valid Authenticode signature from the expected publisher.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_process_safety(
     pid: u32,
     self_pid: u32,
     process_name: &str,
     exe_path: Option<&str>,
     signer: Option<&str>,
+    whitelist: &WhitelistSpec,
+    ctx: &PathContext,
+) -> SafetyDecision {
+    evaluate_process_safety_ext(
+        pid,
+        self_pid,
+        process_name,
+        exe_path,
+        signer,
+        None,
+        whitelist,
+        ctx,
+    )
+}
+
+/// Extended safety evaluation accepting `signature_error` so Tier A binaries in their exact
+/// protected path fail safe (never suspend) when verification *could not run* (an error,
+/// not a bad/missing signature).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_process_safety_ext(
+    pid: u32,
+    self_pid: u32,
+    process_name: &str,
+    exe_path: Option<&str>,
+    signer: Option<&str>,
+    signature_error: Option<&str>,
     whitelist: &WhitelistSpec,
     ctx: &PathContext,
 ) -> SafetyDecision {
@@ -332,6 +396,11 @@ pub fn evaluate_process_safety(
         };
     }
 
+    // 4b. Tier C: commonly abused interpreters/utilities are NEVER auto-trusted.
+    if TIER_C_ABUSED_EXES.contains(&base_name.as_str()) {
+        return SafetyDecision::Actionable;
+    }
+
     let sysroot = ctx
         .get_var("SystemRoot")
         .unwrap_or(r"C:\Windows")
@@ -339,30 +408,55 @@ pub fn evaluate_process_safety(
     let sysroot_cmp = ensure_trailing_slash(&normalize_cmp_path(&sysroot));
     let sys32_cmp = format!("{sysroot_cmp}system32\\");
     let syswow64_cmp = format!("{sysroot_cmp}syswow64\\");
+    let ms_signer_sub = if whitelist.builtin_ignore.signer_substring.trim().is_empty() {
+        "Microsoft"
+    } else {
+        whitelist.builtin_ignore.signer_substring.as_str()
+    };
 
-    // 5. Protected processes in their expected directories.
-    if whitelist
+    // 5. Tier A: protected processes — expected directory AND valid Microsoft signature.
+    let is_tier_a_system32 = whitelist
         .protected_processes
         .system32
         .iter()
         .any(|n| n.eq_ignore_ascii_case(&base_name))
-        && (norm_path.starts_with(&sys32_cmp) || norm_path.starts_with(&syswow64_cmp))
-    {
-        return SafetyDecision::Allow {
-            reason: format!("protected System32 process '{base_name}'"),
-        };
-    }
-
-    if whitelist
+        && (norm_path.starts_with(&sys32_cmp) || norm_path.starts_with(&syswow64_cmp));
+    let is_tier_a_windows_dir = whitelist
         .protected_processes
         .windows_dir
         .iter()
         .any(|n| n.eq_ignore_ascii_case(&base_name))
-        && is_direct_child(&norm_path, &sysroot_cmp)
-    {
-        return SafetyDecision::Allow {
-            reason: format!("protected Windows directory process '{base_name}'"),
-        };
+        && is_direct_child(&norm_path, &sysroot_cmp);
+    let packaged_openconsole = normalize_cmp_path(
+        &ctx.expand_env(r"%ProgramFiles%\WindowsApps\Microsoft.WindowsTerminal_*\OpenConsole.exe"),
+    );
+    let is_tier_a_packaged_console =
+        base_name == "openconsole.exe" && wildcard_path_match(&packaged_openconsole, &norm_path);
+
+    if is_tier_a_system32 || is_tier_a_windows_dir || is_tier_a_packaged_console {
+        if has_matching_signer(signer, ms_signer_sub) {
+            return SafetyDecision::Allow {
+                reason: format!("Tier A protected process '{base_name}' (Microsoft-signed)"),
+            };
+        }
+        // Only fail safe when verification *could not run* (error), NOT on a bad/missing signature.
+        if let Some(err) = signature_error {
+            tracing::warn!(
+                pid,
+                process = %base_name,
+                path = %raw_path,
+                error = %err,
+                "Tier A signature verification error; refusing to suspend"
+            );
+            eprintln!(
+                "[FYPOS WARN] Could not verify Tier A process '{base_name}' at '{raw_path}' (refusing to suspend): {err}"
+            );
+            return SafetyDecision::FailSafeSkip {
+                reason: format!(
+                    "Tier A signature verification error for '{base_name}' at '{raw_path}': {err}"
+                ),
+            };
+        }
     }
 
     let defender_roots: Vec<String> = whitelist
@@ -375,18 +469,22 @@ pub fn evaluate_process_safety(
     if defender_roots
         .iter()
         .any(|root| norm_path.starts_with(root))
+        && has_matching_signer(signer, ms_signer_sub)
     {
         return SafetyDecision::Allow {
-            reason: format!("process inside protected Defender root '{raw_path}'"),
+            reason: format!(
+                "Tier B Defender process inside protected root '{raw_path}' (Microsoft-signed)"
+            ),
         };
     }
 
-    // 6. Built-in ignore full-path wildcard patterns (e.g. Defender / SearchIndexer).
+    // 6. Tier B (and packaged OpenConsole.exe): full-path wildcard AND valid Microsoft signature.
     for pattern in &whitelist.builtin_ignore.paths {
         let expanded = normalize_cmp_path(&ctx.expand_env(pattern));
-        if wildcard_path_match(&expanded, &norm_path) {
+        if wildcard_path_match(&expanded, &norm_path) && has_matching_signer(signer, ms_signer_sub)
+        {
             return SafetyDecision::Allow {
-                reason: format!("matched builtin_ignore pattern '{pattern}'"),
+                reason: format!("matched builtin_ignore pattern '{pattern}' (Microsoft-signed)"),
             };
         }
     }
@@ -400,7 +498,7 @@ pub fn evaluate_process_safety(
         }
     }
 
-    // 8. Known signed readers located under trusted install directories.
+    // 8. Known signed readers located under trusted install directories AND matching signer.
     let pf_cmp = ctx
         .get_var("ProgramFiles")
         .map(|p| ensure_trailing_slash(&normalize_cmp_path(p)));
@@ -425,9 +523,10 @@ pub fn evaluate_process_safety(
             let needle = normalize_cmp_path(d);
             norm_path.contains(&needle)
         });
-        if in_system || in_pf || in_pf86 || in_user_dir {
+        let signer_ok = has_matching_signer(signer, &reader.signer);
+        if (in_system || in_pf || in_pf86 || in_user_dir) && signer_ok {
             return SafetyDecision::Allow {
-                reason: format!("known reader '{}' ({})", reader.name, reader.kind),
+                reason: format!("known signed reader '{}' ({})", reader.name, reader.kind),
             };
         }
     }
@@ -613,6 +712,52 @@ pub fn pid_matches_expected_path(actual_path: Option<&str>, expected_path: &str)
     normalize_cmp_path(actual) == normalize_cmp_path(expected)
 }
 
+/// Delete all outbound Windows Firewall block rules created by FYPOS (`FYPOS Block ...`).
+pub fn remove_all_fypos_firewall_rules() -> Result<usize> {
+    let out = Command::new("netsh")
+        .args(["advfirewall", "firewall", "show", "rule", "name=all"])
+        .output()
+        .context("failed to enumerate firewall rules via netsh")?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut names = extract_fypos_firewall_rule_names(&text);
+    names.sort();
+    names.dedup();
+    let mut removed = 0usize;
+    for rule_name in names {
+        let status = Command::new("netsh")
+            .args([
+                "advfirewall",
+                "firewall",
+                "delete",
+                "rule",
+                &format!("name={rule_name}"),
+            ])
+            .status()
+            .with_context(|| format!("failed to delete firewall rule '{rule_name}'"))?;
+        if status.success() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Extract unique rule names starting with `"FYPOS Block "` from `netsh ... show rule name=all`.
+pub fn extract_fypos_firewall_rule_names(netsh_output: &str) -> Vec<String> {
+    netsh_output
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            let (_, val) = trimmed.split_once(':')?;
+            let name = val.trim();
+            if name.starts_with("FYPOS Block ") {
+                Some(name.to_string())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 /// Remove any outbound Windows Firewall block rule previously added by FYPOS for `exe_path`.
 pub fn unblock_executable_outbound(exe_path: &str) -> Result<()> {
     let exe_name = Path::new(exe_path)
@@ -687,7 +832,9 @@ pub fn resume_process_verified(
         process_start_time: expected_start_time.or(info.creation_time),
         process_name: exe_name,
     };
-    let _ = log_store.append(&record);
+    log_store.append(&record).with_context(|| {
+        format!("resumed PID {pid}, but failed to append event to events.jsonl")
+    })?;
     Ok(firewall_removed)
 }
 
@@ -805,8 +952,18 @@ pub fn terminate_and_quarantine(
             .with_context(|| format!("failed to remove original {}", exe_path.display()))?;
     }
 
+    let quarantined_at = now_utc_iso8601();
+    let meta = QuarantineMetadata {
+        original_path: exe_path.to_string_lossy().to_string(),
+        sha256: hash.clone(),
+        quarantined_at: quarantined_at.clone(),
+        pid,
+        decoy_touched: decoy_touched.to_string(),
+    };
+    meta.save(quarantine_meta_path(&dest))?;
+
     let record = EventRecord {
-        timestamp: now_utc_iso8601(),
+        timestamp: quarantined_at,
         file_path: exe_path.to_string_lossy().to_string(),
         sha256: hash,
         parent_process: None,
@@ -817,7 +974,13 @@ pub fn terminate_and_quarantine(
         process_start_time,
         process_name: file_name.to_string(),
     };
-    let _ = log_store.append(&record);
+    log_store.append(&record).with_context(|| {
+        format!(
+            "quarantined {} to {}, but failed to append event to events.jsonl",
+            exe_path.display(),
+            dest.display()
+        )
+    })?;
 
     Ok(dest)
 }
@@ -852,6 +1015,7 @@ pub enum HitOutcome {
     SkippedFailSafe { reason: String },
     AlreadyHandled,
     LoggedOnly,
+    WouldFreeze { reason: String },
     Frozen { firewall_blocked: bool },
 }
 
@@ -931,8 +1095,11 @@ pub struct Responder {
     path_ctx: PathContext,
     log_store: LogStore,
     apply_firewall: bool,
+    dry_run: bool,
     /// Deduplicates repeated ETW hits (NameCreate/Create/Read) for the same `(pid, start_time)`.
     handled_processes: Mutex<HashSet<(u32, Option<u64>)>>,
+    /// Deduplicates repeated fail-safe skip log lines for `(pid, start_time, decoy)`.
+    handled_failsafe_logs: Mutex<HashSet<(u32, Option<u64>, String)>>,
     /// Short cooldown after "Allow once" so stale queued events from the first hit are ignored.
     allow_once_cooldown: Mutex<HashMap<(u32, Option<u64>), Instant>>,
 }
@@ -948,9 +1115,17 @@ impl Responder {
             path_ctx,
             log_store,
             apply_firewall: true,
+            dry_run: false,
             handled_processes: Mutex::new(HashSet::new()),
+            handled_failsafe_logs: Mutex::new(HashSet::new()),
             allow_once_cooldown: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Enable or disable `--dry-run` mode (log `"would freeze"`, never suspend or block).
+    pub fn with_dry_run(mut self, enabled: bool) -> Self {
+        self.dry_run = enabled;
+        self
     }
 
     /// Clear `handled_processes` for an "Allow once" release and start a brief cooldown
@@ -1057,12 +1232,13 @@ impl Responder {
             }
         }
 
-        let decision = evaluate_process_safety(
+        let decision = evaluate_process_safety_ext(
             info.pid,
             std::process::id(),
             &info.process_name,
             info.exe_path.as_deref(),
             info.signer.as_deref(),
+            info.signature_error.as_deref(),
             whitelist,
             &self.path_ctx,
         );
@@ -1146,20 +1322,34 @@ impl Responder {
                 Ok(HitOutcome::AllowedWhitelisted { reason })
             }
             SafetyDecision::FailSafeSkip { reason } => {
-                tracing::warn!(pid = info.pid, proc = %info.process_name, %reason, "fail-safe skip");
-                let record = EventRecord {
-                    timestamp: now_utc_iso8601(),
-                    file_path,
-                    sha256: None,
-                    parent_process: parent_with_note,
-                    command_line: info.command_line.clone(),
-                    decoy_touched: decoy_touched.to_string(),
-                    action: EventAction::Logged,
-                    pid: info.pid,
-                    process_start_time: info.creation_time,
-                    process_name: info.process_name.clone(),
-                };
-                let _ = self.log_store.append(&record);
+                let skip_key = (
+                    info.pid,
+                    info.creation_time,
+                    decoy_touched.to_ascii_lowercase(),
+                );
+                let should_log = self
+                    .handled_failsafe_logs
+                    .lock()
+                    .map(|mut set| set.insert(skip_key))
+                    .unwrap_or(true);
+                if should_log {
+                    tracing::warn!(pid = info.pid, proc = %info.process_name, %reason, "fail-safe skip");
+                    let record = EventRecord {
+                        timestamp: now_utc_iso8601(),
+                        file_path,
+                        sha256: None,
+                        parent_process: parent_with_note,
+                        command_line: info.command_line.clone(),
+                        decoy_touched: decoy_touched.to_string(),
+                        action: EventAction::Logged,
+                        pid: info.pid,
+                        process_start_time: info.creation_time,
+                        process_name: info.process_name.clone(),
+                    };
+                    if let Err(err) = self.log_store.append(&record) {
+                        tracing::error!(pid = info.pid, %err, "failed to append fail-safe skip event");
+                    }
+                }
                 Ok(HitOutcome::SkippedFailSafe { reason })
             }
             SafetyDecision::Actionable => {
@@ -1182,6 +1372,40 @@ impl Responder {
                     .exe_path
                     .as_deref()
                     .ok_or_else(|| anyhow!("missing exe_path for actionable PID {}", info.pid))?;
+
+                if self.dry_run {
+                    let note = "DRY RUN: would freeze (nothing suspended or firewall-blocked)";
+                    let dry_parent = Some(match parent_with_note {
+                        Some(p) => format!("{p} | {note}"),
+                        None => note.to_string(),
+                    });
+                    tracing::warn!(
+                        pid = info.pid,
+                        exe = exe_path,
+                        decoy = decoy_touched,
+                        "DRY RUN: would freeze"
+                    );
+                    eprintln!(
+                        "[DRY RUN] would freeze PID {} ({}) for touching '{}'",
+                        info.pid, exe_path, decoy_touched
+                    );
+                    let record = EventRecord {
+                        timestamp: now_utc_iso8601(),
+                        file_path,
+                        sha256: computed_sha,
+                        parent_process: dry_parent,
+                        command_line: info.command_line.clone(),
+                        decoy_touched: decoy_touched.to_string(),
+                        action: EventAction::Logged,
+                        pid: info.pid,
+                        process_start_time: info.creation_time,
+                        process_name: info.process_name.clone(),
+                    };
+                    self.log_store.append(&record)?;
+                    return Ok(HitOutcome::WouldFreeze {
+                        reason: format!("would freeze PID {} ({})", info.pid, exe_path),
+                    });
+                }
 
                 if !freeze_on_hit {
                     let record = EventRecord {
@@ -1318,30 +1542,223 @@ mod tests {
         let me = 99999;
 
         let allowed_cases = [
-            ("lsass.exe", r"C:\Windows\System32\lsass.exe"),
-            ("svchost.exe", r"C:\Windows\System32\svchost.exe"),
-            ("explorer.exe", r"C:\Windows\explorer.exe"),
+            // Tier A (expected protected path AND valid Microsoft signature)
+            (
+                "lsass.exe",
+                r"C:\Windows\System32\lsass.exe",
+                "Microsoft Windows",
+            ),
+            (
+                "svchost.exe",
+                r"C:\Windows\System32\svchost.exe",
+                "Microsoft Windows",
+            ),
+            (
+                "conhost.exe",
+                r"C:\Windows\System32\conhost.exe",
+                "Microsoft Windows",
+            ),
+            (
+                "OpenConsole.exe",
+                r"C:\Windows\System32\OpenConsole.exe",
+                "Microsoft Corporation",
+            ),
+            (
+                "OpenConsole.exe",
+                r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.20.0\OpenConsole.exe",
+                "Microsoft Corporation",
+            ),
+            (
+                "explorer.exe",
+                r"C:\Windows\explorer.exe",
+                "Microsoft Windows",
+            ),
+            // Tier B Defender / Search / Security / Servicing / Backup / Cloud Sync
             (
                 "MsMpEng.exe",
                 r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.24090\MsMpEng.exe",
+                "Microsoft Corporation",
+            ),
+            (
+                "MpCmdRun.exe",
+                r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.24090\MpCmdRun.exe",
+                "Microsoft Corporation",
+            ),
+            (
+                "MsSense.exe",
+                r"C:\Program Files\Windows Defender Advanced Threat Protection\MsSense.exe",
+                "Microsoft Corporation",
             ),
             (
                 "SearchProtocolHost.exe",
                 r"C:\Windows\System32\SearchProtocolHost.exe",
+                "Microsoft Windows",
+            ),
+            (
+                "SecurityHealthService.exe",
+                r"C:\Windows\System32\SecurityHealthService.exe",
+                "Microsoft Windows",
+            ),
+            (
+                "smartscreen.exe",
+                r"C:\Windows\System32\smartscreen.exe",
+                "Microsoft Windows",
+            ),
+            (
+                "TiWorker.exe",
+                r"C:\Windows\WinSxS\amd64_foo\TiWorker.exe",
+                "Microsoft Windows",
+            ),
+            (
+                "TrustedInstaller.exe",
+                r"C:\Windows\servicing\TrustedInstaller.exe",
+                "Microsoft Windows",
+            ),
+            (
+                "CompatTelRunner.exe",
+                r"C:\Windows\System32\CompatTelRunner.exe",
+                "Microsoft Windows",
+            ),
+            (
+                "VSSVC.exe",
+                r"C:\Windows\System32\VSSVC.exe",
+                "Microsoft Windows",
+            ),
+            (
+                "wbengine.exe",
+                r"C:\Windows\System32\wbengine.exe",
+                "Microsoft Windows",
+            ),
+            (
+                "fhmanagew.exe",
+                r"C:\Windows\System32\fhmanagew.exe",
+                "Microsoft Windows",
+            ),
+            (
+                "sdclt.exe",
+                r"C:\Windows\System32\sdclt.exe",
+                "Microsoft Windows",
+            ),
+            (
+                "OneDrive.exe",
+                r"C:\Users\Alice\AppData\Local\Microsoft\OneDrive\OneDrive.exe",
+                "Microsoft Corporation",
+            ),
+            (
+                "Dropbox.exe",
+                r"C:\Program Files (x86)\Dropbox\Client\Dropbox.exe",
+                "Dropbox, Inc.",
+            ),
+            (
+                "GoogleDriveFS.exe",
+                r"C:\Program Files\Google\Drive File Stream\99.0\GoogleDriveFS.exe",
+                "Google LLC",
             ),
             (
                 "chrome.exe",
                 r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                "Google LLC",
             ),
         ];
 
-        for (name, path) in allowed_cases {
-            let decision = evaluate_process_safety(1234, me, name, Some(path), None, &wl, &ctx);
+        for (name, path, signer) in allowed_cases {
+            let decision =
+                evaluate_process_safety(1234, me, name, Some(path), Some(signer), &wl, &ctx);
             assert!(
                 matches!(decision, SafetyDecision::Allow { .. }),
-                "expected Allow for {name} at {path}, got {decision:?}"
+                "expected Allow for {name} at {path} signed by {signer}, got {decision:?}"
             );
         }
+
+        // Fake conhost.exe / MsMpEng.exe outside real path MUST still be frozen (even if signed or unsigned)!
+        for (name, path, signer) in [
+            (
+                "conhost.exe",
+                r"C:\Users\Alice\AppData\Local\Temp\conhost.exe",
+                None,
+            ),
+            (
+                "conhost.exe",
+                r"C:\Users\Alice\AppData\Local\Temp\conhost.exe",
+                Some("Microsoft Windows"),
+            ),
+            (
+                "MsMpEng.exe",
+                r"C:\Users\Alice\AppData\Local\Temp\MsMpEng.exe",
+                None,
+            ),
+            (
+                "MsMpEng.exe",
+                r"C:\Users\Alice\AppData\Local\Temp\MsMpEng.exe",
+                Some("Microsoft Corporation"),
+            ),
+            // Expected path WITHOUT valid signature MUST still be frozen!
+            ("conhost.exe", r"C:\Windows\System32\conhost.exe", None),
+            (
+                "MsMpEng.exe",
+                r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.24090\MsMpEng.exe",
+                None,
+            ),
+            (
+                "chrome.exe",
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                None,
+            ),
+            // Tier D shell helpers are NOT blanket-allowed.
+            (
+                "dllhost.exe",
+                r"C:\Windows\System32\dllhost.exe",
+                Some("Microsoft Windows"),
+            ),
+            (
+                "prevhost.exe",
+                r"C:\Windows\System32\prevhost.exe",
+                Some("Microsoft Windows"),
+            ),
+            (
+                "RuntimeBroker.exe",
+                r"C:\Windows\System32\RuntimeBroker.exe",
+                Some("Microsoft Windows"),
+            ),
+            (
+                "taskhostw.exe",
+                r"C:\Windows\System32\taskhostw.exe",
+                Some("Microsoft Windows"),
+            ),
+        ] {
+            let decision = evaluate_process_safety(1234, me, name, Some(path), signer, &wl, &ctx);
+            assert_eq!(
+                decision,
+                SafetyDecision::Actionable,
+                "expected Actionable for {name} at {path} signer={signer:?}, got {decision:?}"
+            );
+        }
+
+        // Tier C abused interpreters/tools MUST stay frozen even when Microsoft-signed in System32!
+        for exe in TIER_C_ABUSED_EXES {
+            let path = format!(r"C:\Windows\System32\{exe}");
+            let decision = evaluate_process_safety(
+                1234,
+                me,
+                exe,
+                Some(&path),
+                Some("Microsoft Windows"),
+                &wl,
+                &ctx,
+            );
+            assert_eq!(
+                decision,
+                SafetyDecision::Actionable,
+                "Tier C binary {exe} MUST remain Actionable"
+            );
+        }
+
+        // Emergency firewall rule parser extracts only FYPOS Block rules.
+        let sample = "Rule Name:                            Other Rule\nRule Name:                            FYPOS Block reader.exe\nRule Name:                            FYPOS Block stealer.exe\n";
+        assert_eq!(
+            extract_fypos_firewall_rule_names(sample),
+            vec!["FYPOS Block reader.exe", "FYPOS Block stealer.exe"]
+        );
     }
 
     #[test]
@@ -1597,5 +2014,298 @@ mod tests {
         assert_eq!(store.read_all().unwrap().len(), 2);
 
         let _ = fs::remove_file(&log_path);
+    }
+
+    #[test]
+    fn repeated_unidentified_failsafe_skips_logged_once() {
+        let wl = load_real_whitelist();
+        let state = Arc::new(RwLock::new(RuntimeState {
+            monitoring_enabled: true,
+            freeze_on_hit: true,
+            notifications_enabled: false,
+            allowed_programs: Vec::new(),
+            whitelist: Some(wl),
+            whitelist_error: None,
+            whitelist_path: None,
+        }));
+        let log_path =
+            std::env::temp_dir().join(format!("fypos-unknown-dedup-{}.jsonl", std::process::id()));
+        let _ = fs::remove_file(&log_path);
+        let store = LogStore::new(&log_path);
+        let responder =
+            Responder::new_shared(state, windows_ctx(), store.clone()).with_firewall_rules(false);
+
+        let unknown = ProcessInfo {
+            pid: 5555,
+            creation_time: Some(777),
+            process_name: String::new(),
+            exe_path: None,
+            ..Default::default()
+        };
+
+        assert!(matches!(
+            responder
+                .handle_decoy_hit(&unknown, "home-passwords")
+                .unwrap(),
+            HitOutcome::SkippedFailSafe { .. }
+        ));
+        assert!(matches!(
+            responder
+                .handle_decoy_hit(&unknown, "home-passwords")
+                .unwrap(),
+            HitOutcome::SkippedFailSafe { .. }
+        ));
+        assert_eq!(store.read_all().unwrap().len(), 1);
+
+        // Distinct decoy touched still logs once.
+        assert!(matches!(
+            responder.handle_decoy_hit(&unknown, "brave").unwrap(),
+            HitOutcome::SkippedFailSafe { .. }
+        ));
+        assert_eq!(store.read_all().unwrap().len(), 2);
+
+        let _ = fs::remove_file(&log_path);
+    }
+
+    #[test]
+    fn spoofed_fypos_ui_exe_is_never_whitelisted_by_filename() {
+        let wl = load_real_whitelist();
+        let state = Arc::new(RwLock::new(RuntimeState {
+            monitoring_enabled: true,
+            freeze_on_hit: true,
+            notifications_enabled: false,
+            allowed_programs: Vec::new(),
+            whitelist: Some(wl),
+            whitelist_error: None,
+            whitelist_path: None,
+        }));
+        let log_path =
+            std::env::temp_dir().join(format!("fypos-ui-spoof-{}.jsonl", std::process::id()));
+        let store = LogStore::new(&log_path);
+        let responder = Responder::new_shared(state, windows_ctx(), store);
+
+        // Regression test: nothing is exempted by filename (even "fypos-ui.exe").
+        let spoofed_ui = ProcessInfo {
+            pid: std::process::id().wrapping_add(12345),
+            creation_time: Some(999),
+            process_name: "fypos-ui.exe".to_string(),
+            exe_path: Some(r"C:\Users\Alice\AppData\Local\Temp\fypos-ui.exe".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(responder.evaluate(&spoofed_ui), SafetyDecision::Actionable);
+    }
+
+    #[test]
+    fn tier_a_verification_error_fails_safe_while_bad_sig_freezes() {
+        let wl = load_real_whitelist();
+        let ctx = windows_ctx();
+        let me = 99999;
+
+        // Tier A in exact protected path with operational verification error -> FailSafeSkip!
+        let err_decision = evaluate_process_safety_ext(
+            1234,
+            me,
+            "conhost.exe",
+            Some(r"C:\Windows\System32\conhost.exe"),
+            None,
+            Some("sharing violation"),
+            &wl,
+            &ctx,
+        );
+        assert!(matches!(err_decision, SafetyDecision::FailSafeSkip { .. }));
+
+        // Same binary with NO error (unsigned / bad signature) -> Actionable!
+        let bad_sig_decision = evaluate_process_safety_ext(
+            1234,
+            me,
+            "conhost.exe",
+            Some(r"C:\Windows\System32\conhost.exe"),
+            None,
+            None,
+            &wl,
+            &ctx,
+        );
+        assert_eq!(bad_sig_decision, SafetyDecision::Actionable);
+
+        // Fake path with verification error is NOT Tier A -> still Actionable!
+        let fake_path_decision = evaluate_process_safety_ext(
+            1234,
+            me,
+            "conhost.exe",
+            Some(r"C:\Users\Alice\AppData\Local\Temp\conhost.exe"),
+            None,
+            Some("sharing violation"),
+            &wl,
+            &ctx,
+        );
+        assert_eq!(fake_path_decision, SafetyDecision::Actionable);
+    }
+
+    #[test]
+    fn dry_run_logs_would_freeze_without_suspending() {
+        let wl = load_real_whitelist();
+        let state = Arc::new(RwLock::new(RuntimeState {
+            monitoring_enabled: true,
+            freeze_on_hit: true,
+            notifications_enabled: false,
+            allowed_programs: Vec::new(),
+            whitelist: Some(wl),
+            whitelist_error: None,
+            whitelist_path: None,
+        }));
+        let log_path =
+            std::env::temp_dir().join(format!("fypos-dry-run-{}.jsonl", std::process::id()));
+        let _ = fs::remove_file(&log_path);
+        let store = LogStore::new(&log_path);
+        let responder = Responder::new_shared(state, windows_ctx(), store.clone())
+            .with_firewall_rules(false)
+            .with_dry_run(true);
+
+        let fake_proc = ProcessInfo {
+            pid: 42424,
+            creation_time: Some(888),
+            process_name: "stealer.exe".to_string(),
+            exe_path: Some(r"C:\Users\Alice\AppData\Local\Temp\stealer.exe".to_string()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            responder
+                .handle_decoy_hit(&fake_proc, "home-passwords")
+                .unwrap(),
+            HitOutcome::WouldFreeze { .. }
+        ));
+        let events = store.read_all().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].action, EventAction::Logged);
+        assert!(events[0]
+            .parent_process
+            .as_deref()
+            .is_some_and(|p| p.contains("would freeze")));
+        let _ = fs::remove_file(&log_path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn real_windows_tier_a_and_b_binaries_are_all_allowed() {
+        let wl = load_real_whitelist();
+        let ctx = PathContext::from_system();
+        let me = 999999;
+
+        let mut candidates: Vec<PathBuf> = vec![
+            // Tier A
+            r"C:\Windows\System32\conhost.exe".into(),
+            r"C:\Windows\System32\svchost.exe".into(),
+            r"C:\Windows\System32\csrss.exe".into(),
+            r"C:\Windows\System32\wininit.exe".into(),
+            r"C:\Windows\System32\winlogon.exe".into(),
+            r"C:\Windows\System32\services.exe".into(),
+            r"C:\Windows\System32\lsass.exe".into(),
+            r"C:\Windows\System32\smss.exe".into(),
+            r"C:\Windows\System32\dwm.exe".into(),
+            r"C:\Windows\System32\fontdrvhost.exe".into(),
+            r"C:\Windows\System32\sihost.exe".into(),
+            r"C:\Windows\System32\ctfmon.exe".into(),
+            r"C:\Windows\System32\audiodg.exe".into(),
+            r"C:\Windows\System32\OpenConsole.exe".into(),
+            r"C:\Windows\explorer.exe".into(),
+            // Tier B
+            r"C:\Windows\System32\SearchIndexer.exe".into(),
+            r"C:\Windows\System32\SearchProtocolHost.exe".into(),
+            r"C:\Windows\System32\SearchFilterHost.exe".into(),
+            r"C:\Windows\System32\SecurityHealthService.exe".into(),
+            r"C:\Windows\System32\smartscreen.exe".into(),
+            r"C:\Windows\servicing\TrustedInstaller.exe".into(),
+            r"C:\Windows\System32\CompatTelRunner.exe".into(),
+            r"C:\Windows\System32\VSSVC.exe".into(),
+            r"C:\Windows\System32\wbengine.exe".into(),
+            r"C:\Windows\System32\fhmanagew.exe".into(),
+            r"C:\Windows\System32\sdclt.exe".into(),
+            r"C:\Program Files\Windows Defender\MsMpEng.exe".into(),
+            r"C:\Program Files\Windows Defender\MpCmdRun.exe".into(),
+            r"C:\Program Files\Windows Defender Advanced Threat Protection\MsSense.exe".into(),
+            r"C:\Program Files\Microsoft OneDrive\OneDrive.exe".into(),
+            r"C:\Program Files (x86)\Dropbox\Client\Dropbox.exe".into(),
+        ];
+
+        // Also locate newest Defender Platform binaries if present.
+        let platform_root = Path::new(r"C:\ProgramData\Microsoft\Windows Defender\Platform");
+        if let Ok(entries) = fs::read_dir(platform_root) {
+            let mut dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            dirs.sort();
+            if let Some(latest) = dirs.last() {
+                for name in [
+                    "MsMpEng.exe",
+                    "MpDefenderCoreService.exe",
+                    "NisSrv.exe",
+                    "MpCmdRun.exe",
+                ] {
+                    candidates.push(latest.join(name));
+                }
+            }
+        }
+
+        // Also locate newest TiWorker.exe under WinSxS if present.
+        let winsxs = Path::new(r"C:\Windows\WinSxS");
+        if let Ok(entries) = fs::read_dir(winsxs) {
+            for e in entries.flatten() {
+                let p = e.path().join("TiWorker.exe");
+                if p.is_file() {
+                    candidates.push(p);
+                    break;
+                }
+            }
+        }
+
+        let mut checked = 0usize;
+        let mut failures = Vec::new();
+        for path in candidates {
+            if !path.is_file() {
+                continue;
+            }
+            checked += 1;
+            let sig = verify_authenticode(&path);
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let valid_signer = if sig.is_valid {
+                sig.signer.as_deref()
+            } else {
+                None
+            };
+            let decision = evaluate_process_safety_ext(
+                12345,
+                me,
+                &name,
+                Some(&path.to_string_lossy()),
+                valid_signer,
+                sig.error.as_deref(),
+                &wl,
+                &ctx,
+            );
+            println!(
+                "  {} | kind={} | valid={} | status=0x{:08X} | signer={:?} | decision={:?}",
+                path.display(),
+                sig.kind.as_str(),
+                sig.is_valid,
+                sig.verify_status,
+                sig.signer,
+                decision
+            );
+            if !matches!(decision, SafetyDecision::Allow { .. }) {
+                failures.push(format!("{} -> {:?}", path.display(), decision));
+            }
+        }
+
+        assert!(checked > 0, "expected to find at least one Windows binary");
+        assert!(
+            failures.is_empty(),
+            "installed Tier A/B binaries were NOT allowed:\n{}",
+            failures.join("\n")
+        );
     }
 }

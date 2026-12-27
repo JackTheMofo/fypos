@@ -7,26 +7,36 @@ pub mod signature;
 pub mod startup;
 
 pub use config::{
-    check_allowed_program, classify_protection_state, normalize_exe_path, resolve_spec_path,
-    AllowCheck, AllowedProgram, Config, DaemonStatus, ProtectionState, CONFIG_PATH,
-    DAEMON_HEARTBEAT_STALE_SECS, DAEMON_STATUS_PATH, DATA_DIR, DECOY_MANIFEST_PATH,
-    DEFAULT_DECOYS_SPEC_PATH, DEFAULT_WHITELIST_SPEC_PATH, EVENTS_LOG_PATH, QUARANTINE_DIR,
+    build_icacls_reset_args, build_icacls_root_acl_args, build_takeown_args, check_allowed_program,
+    check_windows_cmdline_len, classify_protection_state, is_current_process_elevated,
+    is_symlink_or_reparse, join_windows_args, lock_down_data_dir, normalize_exe_path,
+    quote_windows_arg, register_app_user_model_id, resolve_spec_path, resolve_toast_icon_png,
+    run_elevated, AllowCheck, AllowedProgram, AllowedProgramFileStatus, Config, DaemonStatus,
+    ProtectionState, SelfCheckStatus, CONFIG_PATH, DAEMON_HEARTBEAT_STALE_SECS, DAEMON_STATUS_PATH,
+    DATA_DIR, DECOY_COMMANDS_DIR, DECOY_MANIFEST_PATH, DECOY_STATUS_PATH, DEFAULT_DECOYS_SPEC_PATH,
+    DEFAULT_WHITELIST_SPEC_PATH, EVENTS_LOG_PATH, MAX_WINDOWS_CMDLINE_CHARS, QUARANTINE_DIR,
+    SELF_CHECK_STATUS_PATH,
 };
 pub use decoys::{
-    lookup_steam_path, DecoyEntry, DecoyFile, DecoyManager, DecoyManifest, DecoyRegistryEntry,
-    DecoySpec, DetectedDecoy, PathContext, PlantFileOutcome, PlantReport, PlantedFile,
+    lookup_steam_path, DecoyCommand, DecoyCommandEnvelope, DecoyCommandResult, DecoyEntry,
+    DecoyEntryStatus, DecoyFile, DecoyManager, DecoyManifest, DecoyRegistryEntry, DecoySpec,
+    DecoyStatusSnapshot, DetectedDecoy, PathContext, PlantFileOutcome, PlantReport, PlantedFile,
     RemoveOutcome, RemoveReport, VerifyOutcome, VerifyReport, WhitelistSpec,
 };
 pub use log_store::{
-    count_live_held_processes, event_incident_key, format_unix_local, format_utc_iso_as_local,
-    get_process_start_time, is_process_alive_matching, local_utc_offset_secs, now_local_display,
-    now_utc_iso8601, parse_utc_iso8601, sha256_file, sha256_hex, unresolved_frozen_incidents,
-    EventAction, EventRecord, LogStore,
+    can_always_allow_event, collapse_duplicate_events, count_live_held_processes,
+    event_display_program_label, event_incident_key, format_unix_local, format_utc_iso_as_local,
+    get_process_start_time, is_process_alive_matching, is_unidentified_event, is_valid_sha256_hex,
+    local_utc_offset_secs, looks_like_absolute_windows_path, now_local_display, now_utc_iso8601,
+    parse_utc_iso8601, quarantine_meta_path, sha256_file, sha256_hex,
+    unresolved_frozen_event_indices, unresolved_frozen_incidents, AlwaysAllowRequest, DisplayEvent,
+    EventAction, EventRecord, LogStore, QuarantineMetadata,
 };
-pub use signature::{verify_authenticode, SignatureInfo};
+pub use signature::{verify_authenticode, SignatureInfo, SignatureKind};
 pub use startup::{
     assess_suspicious_entry, diff_baselines, extract_executable_path, list_startup_backups,
-    restore_startup_backup, save_startup_backup, scan_system_startup, StartupBackup,
-    StartupBaseline, StartupDiff, StartupEntry, StartupMode, StartupSource, SuspiciousEntry,
-    STARTUP_BACKUP_DIR, STARTUP_BASELINE_PATH, STARTUP_DIFF_PATH,
+    parse_lnk_shortcut, resolve_lnk_shortcut, restore_startup_backup, save_startup_backup,
+    scan_system_startup, LnkTarget, StartupBackup, StartupBaseline, StartupDiff, StartupEntry,
+    StartupMode, StartupSource, SuspiciousEntry, STARTUP_BACKUP_DIR, STARTUP_BASELINE_PATH,
+    STARTUP_DIFF_PATH,
 };
