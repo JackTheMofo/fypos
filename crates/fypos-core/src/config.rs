@@ -926,26 +926,54 @@ pub fn validate_elevated_install_path(exe_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Pure check returning `true` only when `exe_path` strictly matches one of the expected
+/// protected `<root>\FYPOS\fypos-daemon.exe` paths (case-insensitive, no traversal or UNC).
+pub fn is_exact_fypos_install_path_with_roots(exe_path: &Path, program_files_roots: &[&str]) -> bool {
+    let raw = exe_path.to_string_lossy().trim().replace('/', "\\");
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    if stripped.starts_with(r"\\")
+        || stripped.contains(r"\..\")
+        || stripped.ends_with(r"\..")
+        || stripped.contains(r"\.\")
+    {
+        return false;
+    }
+    let lower = stripped.to_ascii_lowercase();
+    program_files_roots.iter().any(|root| {
+        let norm_root = root
+            .trim()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        !norm_root.is_empty() && lower == format!(r"{norm_root}\fypos\fypos-daemon.exe")
+    })
+}
+
+/// Pure check returning `true` only when `exe_path` strictly matches an expected Windows
+/// Program Files FYPOS daemon install path (`%ProgramFiles%`, `%ProgramW6432%`, or
+/// `%ProgramFiles(x86)%`; falls back to `C:\Program Files` and `C:\Program Files (x86)`).
+pub fn is_exact_fypos_install_path(exe_path: &Path) -> bool {
+    let mut roots: Vec<String> = Vec::new();
+    for var in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                roots.push(trimmed.to_string());
+            }
+        }
+    }
+    if roots.is_empty() {
+        roots.push(r"C:\Program Files".to_string());
+        roots.push(r"C:\Program Files (x86)".to_string());
+    }
+    let refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+    is_exact_fypos_install_path_with_roots(exe_path, &refs)
+}
+
 /// Check whether `exe_path` is an installed `fypos-daemon.exe` inside a standard admin-only
 /// Program Files location (used to validate FYPOS's own scheduled task).
 pub fn is_installed_fypos_daemon_path(exe_path: &Path) -> bool {
-    let file_ok = exe_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("fypos-daemon.exe"));
-    if !file_ok {
-        return false;
-    }
-    let lower = exe_path
-        .to_string_lossy()
-        .replace('/', "\\")
-        .to_ascii_lowercase();
-    let in_program_files = lower.contains(r"\program files\fypos\fypos-daemon.exe")
-        || lower.contains(r"\program files (x86)\fypos\fypos-daemon.exe");
-    if !in_program_files {
-        return false;
-    }
-    validate_elevated_install_path(exe_path).is_ok()
+    is_exact_fypos_install_path(exe_path) && validate_elevated_install_path(exe_path).is_ok()
 }
 
 /// Register the `AppUserModelId` under `HKCU\Software\Classes\AppUserModelId\<app_id>`

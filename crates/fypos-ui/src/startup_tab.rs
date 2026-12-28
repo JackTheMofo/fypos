@@ -222,6 +222,13 @@ impl StartupTab {
 
     fn disable_or_remove_entry(&mut self, entry: &StartupEntry) -> Option<AppNotice> {
         self.confirm_disable = None;
+        if is_trusted_fypos_task(entry) {
+            return Some(AppNotice::alert(
+                "FYPOS's own startup task cannot be removed here. Open Settings → Advanced and use \"Uninstall startup task\".",
+                None,
+                None,
+            ));
+        }
         let label = friendly_startup_name(&entry.name, entry.executable_path.as_deref());
         let key = entry.key();
         match crate::elevated::disable_startup_entry_elevated(entry) {
@@ -268,6 +275,13 @@ impl StartupTab {
     }
 
     fn build_display_rows(&self) -> Vec<DisplayStartupRow> {
+        self.build_display_rows_with_trust_check(is_trusted_fypos_task)
+    }
+
+    fn build_display_rows_with_trust_check(
+        &self,
+        is_trusted_task: impl Fn(&StartupEntry) -> bool,
+    ) -> Vec<DisplayStartupRow> {
         let removed_keys: HashSet<(StartupSource, String)> = self
             .diff
             .as_ref()
@@ -297,6 +311,16 @@ impl StartupTab {
 
         if let Some(diff) = &self.diff {
             for e in &diff.added {
+                if is_trusted_task(e) {
+                    by_key.entry(e.key()).or_insert_with(|| DisplayStartupRow {
+                        bucket: RowBucket::Baseline,
+                        key_id: entry_key_id(e),
+                        friendly_name: friendly_startup_name(&e.name, e.executable_path.as_deref()),
+                        entry: e.clone(),
+                        reasons: Vec::new(),
+                    });
+                    continue;
+                }
                 let row = by_key.entry(e.key()).or_insert_with(|| DisplayStartupRow {
                     bucket: RowBucket::NewOrModified,
                     key_id: entry_key_id(e),
@@ -308,6 +332,21 @@ impl StartupTab {
                 row.entry = e.clone();
             }
             for (_, new_e) in &diff.modified {
+                if is_trusted_task(new_e) {
+                    by_key
+                        .entry(new_e.key())
+                        .or_insert_with(|| DisplayStartupRow {
+                            bucket: RowBucket::Baseline,
+                            key_id: entry_key_id(new_e),
+                            friendly_name: friendly_startup_name(
+                                &new_e.name,
+                                new_e.executable_path.as_deref(),
+                            ),
+                            entry: new_e.clone(),
+                            reasons: Vec::new(),
+                        });
+                    continue;
+                }
                 let row = by_key
                     .entry(new_e.key())
                     .or_insert_with(|| DisplayStartupRow {
@@ -324,6 +363,21 @@ impl StartupTab {
                 row.entry = new_e.clone();
             }
             for s in &diff.suspicious {
+                if is_trusted_task(&s.entry) {
+                    by_key
+                        .entry(s.entry.key())
+                        .or_insert_with(|| DisplayStartupRow {
+                            bucket: RowBucket::Baseline,
+                            key_id: entry_key_id(&s.entry),
+                            friendly_name: friendly_startup_name(
+                                &s.entry.name,
+                                s.entry.executable_path.as_deref(),
+                            ),
+                            entry: s.entry.clone(),
+                            reasons: Vec::new(),
+                        });
+                    continue;
+                }
                 let key_id = entry_key_id(&s.entry);
                 let reasons: Vec<String> = if self.leftover_keys.contains(&key_id) {
                     s.reasons
@@ -481,8 +535,7 @@ impl StartupTab {
             .collect();
 
         let has_scan = self.diff.is_some() && self.baseline.is_some();
-        let susp_count = self.diff.as_ref().map(|d| d.suspicious.len()).unwrap_or(0);
-        let added_count = self.diff.as_ref().map(|d| d.added.len()).unwrap_or(0);
+        let (header_label, header_fg, header_bg) = startup_header_badge(has_scan, &all_rows);
 
         ScrollArea::vertical()
             .id_salt("startup_tab_scroll")
@@ -495,15 +548,7 @@ impl StartupTab {
                     ui.set_max_width(card_inner_w);
                     crate::theme::row_centered_wrapped(ui, |ui| {
                         ui.label(RichText::new("Startup Entries").strong());
-                        if !has_scan {
-                            badge(ui, "Not scanned", NEUTRAL_FG, NEUTRAL_BG);
-                        } else if susp_count > 0 {
-                            badge(ui, &format!("{susp_count} suspicious"), BAD_FG, BAD_BG);
-                        } else if added_count > 0 {
-                            badge(ui, &format!("{added_count} new"), WARN_FG, WARN_BG);
-                        } else {
-                            badge(ui, "clean", OK_FG, OK_BG);
-                        }
+                        badge(ui, &header_label, header_fg, header_bg);
                         ui.label(
                             RichText::new(format!("({} shown)", visible_rows.len()))
                                 .color(TEXT_MUTED),
@@ -528,23 +573,32 @@ impl StartupTab {
                     } else {
                         for (idx, row) in visible_rows.iter().enumerate() {
                             let is_expanded = self.expanded_details.contains(&row.key_id);
+                            let is_fypos_own_task = is_trusted_fypos_task(&row.entry);
                             let is_flagged = row.bucket == RowBucket::Suspicious;
                             let is_new = row.bucket == RowBucket::NewOrModified;
 
                             let row_w = ui.available_width();
                             let btn_pad_x = ui.spacing().button_padding.x * 2.0_f32;
-                            let disable_label = "Disable / Remove";
-                            let disable_text_w = ui
+                            let action_label = if is_fypos_own_task {
+                                "Manage in Settings"
+                            } else {
+                                "Disable / Remove"
+                            };
+                            let action_text_w = ui
                                 .painter()
                                 .layout_no_wrap(
-                                    disable_label.to_string(),
+                                    action_label.to_string(),
                                     egui::FontId::new(13.0_f32, crate::theme::inter_semi_family()),
                                     TEXT_PRIMARY,
                                 )
                                 .size()
                                 .x;
-                            let disable_btn_w = disable_text_w + btn_pad_x.max(20.0_f32);
-                            let trust_btn_w = if is_flagged || is_new {
+                            let disable_btn_w = if is_fypos_own_task {
+                                action_text_w + 8.0_f32
+                            } else {
+                                action_text_w + btn_pad_x.max(20.0_f32)
+                            };
+                            let trust_btn_w = if !is_fypos_own_task && (is_flagged || is_new) {
                                 68.0_f32
                             } else {
                                 0.0_f32
@@ -593,9 +647,7 @@ impl StartupTab {
                                                 badge(ui, "Suspicious", BAD_FG, BAD_BG);
                                             } else if is_new {
                                                 badge(ui, "New", WARN_FG, WARN_BG);
-                                            } else if row.entry.trusted
-                                                || is_trusted_fypos_task(&row.entry)
-                                            {
+                                            } else if row.entry.trusted || is_fypos_own_task {
                                                 badge(ui, "Trusted", OK_FG, OK_BG);
                                             }
                                             badge(
@@ -606,9 +658,10 @@ impl StartupTab {
                                             );
                                             match row.entry.signature_valid {
                                                 Some(true) => badge(ui, "signed", OK_FG, OK_BG),
-                                                Some(false) => {
+                                                Some(false) if !is_fypos_own_task => {
                                                     badge(ui, "unsigned", WARN_FG, WARN_BG)
                                                 }
+                                                Some(false) => {}
                                                 None if self
                                                     .leftover_keys
                                                     .contains(&row.key_id) =>
@@ -670,32 +723,54 @@ impl StartupTab {
                                             egui::pos2(rx - disable_btn_w, ccy - row_h * 0.5_f32),
                                             egui::vec2(disable_btn_w, row_h),
                                         );
-                                        let disable_resp = ui.allocate_new_ui(
-                                            egui::UiBuilder::new().max_rect(disable_rect),
-                                            |ui| {
-                                                let disable_btn = egui::Button::new(
-                                                    RichText::new(disable_label)
-                                                        .font(egui::FontId::new(
-                                                            13.0_f32,
-                                                            crate::theme::inter_semi_family(),
-                                                        ))
-                                                        .color(if is_flagged {
-                                                            BAD_FG
-                                                        } else {
-                                                            TEXT_PRIMARY
-                                                        }),
-                                                )
-                                                .wrap_mode(egui::TextWrapMode::Extend)
-                                                .min_size(egui::vec2(disable_btn_w, row_h));
-                                                ui.add(disable_btn)
-                                            },
-                                        );
-                                        if disable_resp.inner.clicked() {
-                                            self.confirm_disable = Some(row.entry.clone());
+                                        if is_fypos_own_task {
+                                            ui.allocate_new_ui(
+                                                egui::UiBuilder::new().max_rect(disable_rect),
+                                                |ui| {
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.label(
+                                                                RichText::new(action_label)
+                                                                    .color(TEXT_MUTED),
+                                                            )
+                                                            .on_hover_text(
+                                                                "To disable or remove FYPOS's own startup task, open Settings → Advanced and click \"Uninstall startup task\".",
+                                                            );
+                                                        },
+                                                    );
+                                                },
+                                            );
+                                        } else {
+                                            let disable_resp = ui.allocate_new_ui(
+                                                egui::UiBuilder::new().max_rect(disable_rect),
+                                                |ui| {
+                                                    let disable_btn = egui::Button::new(
+                                                        RichText::new(action_label)
+                                                            .font(egui::FontId::new(
+                                                                13.0_f32,
+                                                                crate::theme::inter_semi_family(),
+                                                            ))
+                                                            .color(if is_flagged {
+                                                                BAD_FG
+                                                            } else {
+                                                                TEXT_PRIMARY
+                                                            }),
+                                                    )
+                                                    .wrap_mode(egui::TextWrapMode::Extend)
+                                                    .min_size(egui::vec2(disable_btn_w, row_h));
+                                                    ui.add(disable_btn)
+                                                },
+                                            );
+                                            if disable_resp.inner.clicked() {
+                                                self.confirm_disable = Some(row.entry.clone());
+                                            }
                                         }
                                         rx = disable_rect.left();
 
-                                        if is_flagged || is_new {
+                                        if !is_fypos_own_task && (is_flagged || is_new) {
                                             rx -= 8.0_f32;
                                             let trust_rect = egui::Rect::from_min_size(
                                                 egui::pos2(rx - trust_btn_w, ccy - row_h * 0.5_f32),
@@ -1041,6 +1116,36 @@ impl StartupTab {
     }
 }
 
+fn startup_header_badge(
+    has_scan: bool,
+    rows: &[DisplayStartupRow],
+) -> (String, egui::Color32, egui::Color32) {
+    if !has_scan {
+        return ("Not scanned".to_string(), NEUTRAL_FG, NEUTRAL_BG);
+    }
+    let susp_count = rows
+        .iter()
+        .filter(|r| r.bucket == RowBucket::Suspicious)
+        .count();
+    let new_count = rows
+        .iter()
+        .filter(|r| r.bucket == RowBucket::NewOrModified)
+        .count();
+    if susp_count > 0 && new_count > 0 {
+        (
+            format!("{susp_count} suspicious, {new_count} new"),
+            BAD_FG,
+            BAD_BG,
+        )
+    } else if susp_count > 0 {
+        (format!("{susp_count} suspicious"), BAD_FG, BAD_BG)
+    } else if new_count > 0 {
+        (format!("{new_count} new"), WARN_FG, WARN_BG)
+    } else {
+        ("clean".to_string(), OK_FG, OK_BG)
+    }
+}
+
 fn entry_key_id(entry: &StartupEntry) -> String {
     format!("{:?}:{}", entry.source, entry.name.to_ascii_lowercase())
 }
@@ -1318,5 +1423,88 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].bucket, RowBucket::Baseline);
         assert!(rows[0].reasons.is_empty());
+    }
+
+    #[test]
+    fn header_badge_matches_rows_including_modified_and_trusted_fypos_task() {
+        let mut tab = StartupTab::new();
+        let fypos_old = StartupEntry {
+            source: StartupSource::ScheduledTask,
+            name: "FYPOS".to_string(),
+            command: r#""C:\Program Files\FYPOS\fypos-daemon.exe" --daemon"#.to_string(),
+            executable_path: Some(r"C:\Program Files\FYPOS\fypos-daemon.exe".to_string()),
+            sha256: Some("aa".repeat(32)),
+            signature_valid: Some(false),
+            signer: None,
+            target_path: None,
+            arguments: None,
+            trusted: false,
+        };
+        let fypos_new = StartupEntry {
+            sha256: Some("bb".repeat(32)),
+            ..fypos_old.clone()
+        };
+        let other_old = StartupEntry {
+            source: StartupSource::RegistryHkcuRun,
+            name: "SomeApp".to_string(),
+            command: r"C:\Tools\app.exe".to_string(),
+            executable_path: Some(r"C:\Tools\app.exe".to_string()),
+            sha256: Some("cc".repeat(32)),
+            signature_valid: Some(true),
+            signer: Some("Vendor".to_string()),
+            target_path: None,
+            arguments: None,
+            trusted: true,
+        };
+        let other_new = StartupEntry {
+            sha256: Some("dd".repeat(32)),
+            ..other_old.clone()
+        };
+        let roots = [r"C:\Program Files", r"C:\Program Files (x86)"];
+        let trust_fn = |e: &StartupEntry| {
+            fypos_core::is_trusted_fypos_task_with_path_check(e, |p| {
+                fypos_core::is_exact_fypos_install_path_with_roots(p, &roots)
+            })
+        };
+
+        // Case 1: Only stale trusted FYPOS task in diff.modified -> stays Baseline and badge is "clean".
+        tab.baseline = Some(StartupBaseline {
+            captured_at: "2026-12-28T08:00:00Z".to_string(),
+            entries: vec![fypos_old.clone()],
+        });
+        tab.diff = Some(StartupDiff {
+            scanned_at: "2026-12-28T09:00:00Z".to_string(),
+            baseline_captured_at: "2026-12-28T08:00:00Z".to_string(),
+            added: vec![],
+            removed: vec![],
+            modified: vec![(fypos_old.clone(), fypos_new.clone())],
+            suspicious: vec![],
+            unreadable_tasks_count: 0,
+        });
+        let rows = tab.build_display_rows_with_trust_check(trust_fn);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].bucket, RowBucket::Baseline);
+        assert_eq!(startup_header_badge(true, &rows).0, "clean");
+
+        // Case 2: Non-FYPOS modified entry (added is empty!) -> row is NewOrModified AND badge is "1 new" (never "clean").
+        tab.baseline = Some(StartupBaseline {
+            captured_at: "2026-12-28T08:00:00Z".to_string(),
+            entries: vec![fypos_old, other_old.clone()],
+        });
+        tab.diff = Some(StartupDiff {
+            scanned_at: "2026-12-28T09:00:00Z".to_string(),
+            baseline_captured_at: "2026-12-28T08:00:00Z".to_string(),
+            added: vec![],
+            removed: vec![],
+            modified: vec![(other_old, other_new)],
+            suspicious: vec![],
+            unreadable_tasks_count: 0,
+        });
+        let rows = tab.build_display_rows_with_trust_check(trust_fn);
+        assert_eq!(rows[0].entry.name, "SomeApp");
+        assert_eq!(rows[0].bucket, RowBucket::NewOrModified);
+        assert_eq!(startup_header_badge(true, &rows).0, "1 new");
+        assert_eq!(rows[1].entry.name, "FYPOS");
+        assert_eq!(rows[1].bucket, RowBucket::Baseline);
     }
 }

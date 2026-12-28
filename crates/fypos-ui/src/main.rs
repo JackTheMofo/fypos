@@ -460,11 +460,25 @@ impl FyposApp {
         let startup_diff = StartupDiff::load(STARTUP_DIFF_PATH).ok();
         let suspicious_startup_count = startup_diff
             .as_ref()
-            .map(|d| d.suspicious.len())
+            .map(|d| {
+                d.suspicious
+                    .iter()
+                    .filter(|s| !fypos_core::is_trusted_fypos_task(&s.entry))
+                    .count()
+            })
             .unwrap_or(0);
         let new_startup_count = startup_diff
             .as_ref()
-            .map(|d| d.added.len() + d.modified.len())
+            .map(|d| {
+                d.added
+                    .iter()
+                    .filter(|e| !fypos_core::is_trusted_fypos_task(e))
+                    .count()
+                    + d.modified
+                        .iter()
+                        .filter(|(_, new_e)| !fypos_core::is_trusted_fypos_task(new_e))
+                        .count()
+            })
             .unwrap_or(0);
         let self_check_passed =
             fypos_core::SelfCheckStatus::load(fypos_core::SELF_CHECK_STATUS_PATH)

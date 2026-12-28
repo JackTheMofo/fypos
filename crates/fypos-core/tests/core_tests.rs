@@ -2,11 +2,13 @@ use fypos_core::{
     assess_suspicious_entry, assess_suspicious_entry_with_acl, build_icacls_reset_args,
     build_icacls_root_acl_args, build_takeown_args, can_always_allow_event,
     check_windows_cmdline_len, classify_protection_state, cleanup_unsafe_leveldb_decoys,
-    collapse_duplicate_events, collect_unnotified_startup_alerts, compute_background_startup_scan,
-    decode_task_xml_bytes, diff_baselines, event_display_program_label, extract_executable_path,
-    format_unix_local, icacls_grants_standard_user_write, is_admin_only_missing_path_with_acl,
-    is_builtin_windows_task, is_leveldb_managed_filename, is_real_leveldb_dir,
-    is_trusted_fypos_task, is_unidentified_event, is_unsafe_leveldb_decoy_path, join_windows_args,
+    collapse_duplicate_events, collect_unnotified_startup_alerts,
+    collect_unnotified_startup_alerts_with_trust_check, compute_background_startup_scan,
+    decode_task_xml_bytes, diff_baselines, diff_baselines_with_trust_check,
+    event_display_program_label, extract_executable_path, format_unix_local,
+    icacls_grants_standard_user_write, is_admin_only_missing_path_with_acl,
+    is_builtin_windows_task, is_exact_fypos_install_path_with_roots, is_leveldb_managed_filename,
+    is_real_leveldb_dir, is_trusted_fypos_task, is_trusted_fypos_task_with_path_check, is_unidentified_event, is_unsafe_leveldb_decoy_path, join_windows_args,
     list_startup_backups, merge_and_prune_baseline, merge_startup_scans,
     normalize_startup_exe_path, now_utc_iso8601, parse_lnk_shortcut, parse_utc_iso8601,
     quarantine_meta_path, quote_windows_arg, remove_entry_from_snapshots, restore_missing_decoys,
@@ -1940,4 +1942,248 @@ fn real_leveldb_dirs_block_planting_restore_and_clean_up_unsafe_decoys() {
         planted_at: "2026-12-28T00:00:00Z".to_string(),
     });
     assert!(!is_real_leveldb_dir(&fake_ldb_dir, &fake_manifest));
+}
+
+#[test]
+fn fypos_own_task_requires_exact_install_path_and_command() {
+    let roots = [r"C:\Program Files", r"C:\Program Files (x86)"];
+    let exact_ok = |p: &std::path::Path| is_exact_fypos_install_path_with_roots(p, &roots);
+
+    assert!(exact_ok(std::path::Path::new(
+        r"C:\Program Files\FYPOS\fypos-daemon.exe"
+    )));
+    assert!(exact_ok(std::path::Path::new(
+        r"c:\program files (x86)\fypos\fypos-daemon.exe"
+    )));
+    assert!(!exact_ok(std::path::Path::new(
+        r"C:\Fake\Program Files\FYPOS\fypos-daemon.exe"
+    )));
+    assert!(!exact_ok(std::path::Path::new(
+        r"C:\Program Files\FYPOS\sub\fypos-daemon.exe"
+    )));
+    assert!(!exact_ok(std::path::Path::new(
+        r"C:\Program Files\FYPOS\..\FYPOS\fypos-daemon.exe"
+    )));
+    assert!(!exact_ok(std::path::Path::new(
+        r"\\server\share\Program Files\FYPOS\fypos-daemon.exe"
+    )));
+    assert!(!exact_ok(std::path::Path::new(
+        r"C:\Program Files\FYPOS\fypos-daemon-evil.exe"
+    )));
+
+    let make_task = |name: &str, cmd: &str, exe: Option<&str>, args: Option<&str>| StartupEntry {
+        source: StartupSource::ScheduledTask,
+        name: name.to_string(),
+        command: cmd.to_string(),
+        executable_path: exe.map(str::to_string),
+        sha256: Some("11".repeat(32)),
+        signature_valid: Some(false),
+        signer: None,
+        target_path: None,
+        arguments: args.map(str::to_string),
+        trusted: false,
+    };
+
+    let valid = make_task(
+        "FYPOS",
+        r#""C:\Program Files\FYPOS\fypos-daemon.exe" --daemon"#,
+        Some(r"C:\Program Files\FYPOS\fypos-daemon.exe"),
+        None,
+    );
+    assert!(is_trusted_fypos_task_with_path_check(&valid, exact_ok));
+    assert!(
+        !is_trusted_fypos_task_with_path_check(&valid, |_| false),
+        "must fail when protected folder / ACL check fails"
+    );
+
+    let valid_leading_slash = make_task(
+        r"\FYPOS",
+        r"C:\Program Files\FYPOS\fypos-daemon.exe --daemon",
+        Some(r"C:\Program Files\FYPOS\fypos-daemon.exe"),
+        None,
+    );
+    assert!(is_trusted_fypos_task_with_path_check(
+        &valid_leading_slash,
+        exact_ok
+    ));
+
+    // Reject look-alikes by name, source, path, or altered command/arguments.
+    let lookalikes = [
+        // Extra trailing argument
+        make_task(
+            "FYPOS",
+            r#""C:\Program Files\FYPOS\fypos-daemon.exe" --daemon --evil"#,
+            Some(r"C:\Program Files\FYPOS\fypos-daemon.exe"),
+            None,
+        ),
+        // Command chaining
+        make_task(
+            "FYPOS",
+            r#""C:\Program Files\FYPOS\fypos-daemon.exe" --daemon && cmd.exe"#,
+            Some(r"C:\Program Files\FYPOS\fypos-daemon.exe"),
+            None,
+        ),
+        // Missing --daemon
+        make_task(
+            "FYPOS",
+            r#""C:\Program Files\FYPOS\fypos-daemon.exe""#,
+            Some(r"C:\Program Files\FYPOS\fypos-daemon.exe"),
+            None,
+        ),
+        // Wrong flag containing --daemon substring in another arg
+        make_task(
+            "FYPOS",
+            r#""C:\Program Files\FYPOS\fypos-daemon.exe" --stop --daemon"#,
+            Some(r"C:\Program Files\FYPOS\fypos-daemon.exe"),
+            None,
+        ),
+        // Forged executable_path mismatching command
+        make_task(
+            "FYPOS",
+            r#""C:\Temp\evil.exe" --daemon"#,
+            Some(r"C:\Program Files\FYPOS\fypos-daemon.exe"),
+            None,
+        ),
+        // Subfolder task named FYPOS
+        make_task(
+            r"Other\FYPOS",
+            r#""C:\Program Files\FYPOS\fypos-daemon.exe" --daemon"#,
+            Some(r"C:\Program Files\FYPOS\fypos-daemon.exe"),
+            None,
+        ),
+        // Wrong task name
+        make_task(
+            "FYPOS-Helper",
+            r#""C:\Program Files\FYPOS\fypos-daemon.exe" --daemon"#,
+            Some(r"C:\Program Files\FYPOS\fypos-daemon.exe"),
+            None,
+        ),
+        // Wrong install folder
+        make_task(
+            "FYPOS",
+            r#""C:\Temp\FYPOS\fypos-daemon.exe" --daemon"#,
+            Some(r"C:\Temp\FYPOS\fypos-daemon.exe"),
+            None,
+        ),
+        // Non-ScheduledTask source
+        StartupEntry {
+            source: StartupSource::RegistryHkcuRun,
+            ..valid.clone()
+        },
+        // Extra arguments field when command already has --daemon
+        make_task(
+            "FYPOS",
+            r#""C:\Program Files\FYPOS\fypos-daemon.exe" --daemon"#,
+            Some(r"C:\Program Files\FYPOS\fypos-daemon.exe"),
+            Some("--extra"),
+        ),
+    ];
+    for candidate in &lookalikes {
+        assert!(
+            !is_trusted_fypos_task_with_path_check(candidate, exact_ok),
+            "expected look-alike to be rejected: {candidate:?}"
+        );
+    }
+}
+
+#[test]
+fn upgrade_replacing_fypos_daemon_does_not_alert_but_lookalike_does() {
+    let ctx = PathContext::with_env(std::collections::BTreeMap::<String, String>::new());
+    let roots = [r"C:\Program Files", r"C:\Program Files (x86)"];
+    let trust_fn = |e: &StartupEntry| {
+        is_trusted_fypos_task_with_path_check(e, |p| {
+            is_exact_fypos_install_path_with_roots(p, &roots)
+        })
+    };
+
+    let old_fypos = StartupEntry {
+        source: StartupSource::ScheduledTask,
+        name: "FYPOS".to_string(),
+        command: r#""C:\Program Files\FYPOS\fypos-daemon.exe" --daemon"#.to_string(),
+        executable_path: Some(r"C:\Program Files\FYPOS\fypos-daemon.exe".to_string()),
+        sha256: Some("aa".repeat(32)),
+        signature_valid: Some(false),
+        signer: None,
+        target_path: None,
+        arguments: None,
+        trusted: false,
+    };
+    let upgraded_fypos = StartupEntry {
+        sha256: Some("bb".repeat(32)),
+        ..old_fypos.clone()
+    };
+
+    // 1. First scan with trusted task -> no added, no modified, no suspicious.
+    let empty_base = StartupBaseline {
+        captured_at: "2026-12-28T08:00:00Z".to_string(),
+        entries: vec![],
+    };
+    let curr_first = StartupBaseline {
+        captured_at: "2026-12-28T08:05:00Z".to_string(),
+        entries: vec![old_fypos.clone()],
+    };
+    let first_diff = diff_baselines_with_trust_check(&empty_base, &curr_first, &ctx, trust_fn);
+    assert!(first_diff.added.is_empty());
+    assert!(first_diff.modified.is_empty());
+    assert!(first_diff.suspicious.is_empty());
+
+    // 2. Upgrade replaces fypos-daemon.exe (SHA-256 changes) -> STILL no modified/new/suspicious.
+    let base_with_old = StartupBaseline {
+        captured_at: "2026-12-28T08:00:00Z".to_string(),
+        entries: vec![old_fypos.clone()],
+    };
+    let curr_upgraded = StartupBaseline {
+        captured_at: "2026-12-28T09:00:00Z".to_string(),
+        entries: vec![upgraded_fypos.clone()],
+    };
+    let upgrade_diff =
+        diff_baselines_with_trust_check(&base_with_old, &curr_upgraded, &ctx, trust_fn);
+    assert!(upgrade_diff.added.is_empty());
+    assert!(upgrade_diff.modified.is_empty());
+    assert!(upgrade_diff.suspicious.is_empty());
+
+    // 3. Tampered FYPOS task (extra arg injected) -> MUST be flagged as modified AND suspicious.
+    let tampered_fypos = StartupEntry {
+        command: r#""C:\Program Files\FYPOS\fypos-daemon.exe" --daemon --evil"#.to_string(),
+        ..upgraded_fypos.clone()
+    };
+    let curr_tampered = StartupBaseline {
+        captured_at: "2026-12-28T09:10:00Z".to_string(),
+        entries: vec![tampered_fypos.clone()],
+    };
+    let tampered_diff =
+        diff_baselines_with_trust_check(&base_with_old, &curr_tampered, &ctx, trust_fn);
+    assert_eq!(tampered_diff.modified.len(), 1);
+    assert_eq!(tampered_diff.suspicious.len(), 1);
+
+    // 4. Stale diff containing trusted FYPOS task never emits toast notification,
+    //    while tampered look-alike DOES emit notification.
+    let mut notify_state = StartupNotifyState::default();
+    let stale_diff = StartupDiff {
+        scanned_at: "2026-12-28T09:00:00Z".to_string(),
+        baseline_captured_at: "2026-12-28T08:00:00Z".to_string(),
+        added: vec![upgraded_fypos.clone()],
+        removed: vec![],
+        modified: vec![(old_fypos, upgraded_fypos.clone())],
+        suspicious: vec![fypos_core::SuspiciousEntry {
+            entry: upgraded_fypos,
+            reasons: vec!["stale".to_string()],
+        }],
+        unreadable_tasks_count: 0,
+    };
+    let (alerts, _) =
+        collect_unnotified_startup_alerts_with_trust_check(&stale_diff, &mut notify_state, trust_fn);
+    assert!(
+        alerts.is_empty(),
+        "trusted FYPOS task must never notify from stale diff"
+    );
+
+    let (tampered_alerts, dirty) = collect_unnotified_startup_alerts_with_trust_check(
+        &tampered_diff,
+        &mut notify_state,
+        trust_fn,
+    );
+    assert!(dirty);
+    assert_eq!(tampered_alerts.len(), 1);
+    assert_eq!(tampered_alerts[0].0, "FYPOS");
 }

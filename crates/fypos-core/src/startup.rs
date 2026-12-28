@@ -92,12 +92,24 @@ pub fn collect_unnotified_startup_alerts(
     diff: &StartupDiff,
     notify_state: &mut StartupNotifyState,
 ) -> (Vec<(String, String, Vec<String>)>, bool) {
+    collect_unnotified_startup_alerts_with_trust_check(diff, notify_state, is_trusted_fypos_task)
+}
+
+/// Testable core of [`collect_unnotified_startup_alerts`] accepting a custom trust predicate.
+pub fn collect_unnotified_startup_alerts_with_trust_check(
+    diff: &StartupDiff,
+    notify_state: &mut StartupNotifyState,
+    is_trusted_task: impl Fn(&StartupEntry) -> bool,
+) -> (Vec<(String, String, Vec<String>)>, bool) {
     let mut active_sigs = std::collections::BTreeSet::new();
     let mut alerts = Vec::new();
     let mut seen_keys = std::collections::BTreeSet::new();
     let mut dirty = false;
 
     for susp in &diff.suspicious {
+        if is_trusted_task(&susp.entry) {
+            continue;
+        }
         let sig = startup_entry_notify_signature("suspicious", &susp.entry);
         seen_keys.insert(susp.entry.key());
         active_sigs.insert(sig.clone());
@@ -112,7 +124,7 @@ pub fn collect_unnotified_startup_alerts(
     }
 
     for entry in &diff.added {
-        if seen_keys.contains(&entry.key()) {
+        if is_trusted_task(entry) || seen_keys.contains(&entry.key()) {
             continue;
         }
         let sig = startup_entry_notify_signature("new", entry);
@@ -129,7 +141,7 @@ pub fn collect_unnotified_startup_alerts(
     }
 
     for (_, new_entry) in &diff.modified {
-        if seen_keys.contains(&new_entry.key()) {
+        if is_trusted_task(new_entry) || seen_keys.contains(&new_entry.key()) {
             continue;
         }
         let sig = startup_entry_notify_signature("modified", new_entry);
@@ -566,6 +578,16 @@ pub fn diff_baselines(
     current: &StartupBaseline,
     ctx: &PathContext,
 ) -> StartupDiff {
+    diff_baselines_with_trust_check(baseline, current, ctx, is_trusted_fypos_task)
+}
+
+/// Testable core of [`diff_baselines`] accepting a custom trusted-FYPOS-task predicate.
+pub fn diff_baselines_with_trust_check(
+    baseline: &StartupBaseline,
+    current: &StartupBaseline,
+    ctx: &PathContext,
+    is_trusted_task: impl Fn(&StartupEntry) -> bool,
+) -> StartupDiff {
     let base_map: BTreeMap<(StartupSource, String), &StartupEntry> =
         baseline.entries.iter().map(|e| (e.key(), e)).collect();
     let curr_map: BTreeMap<(StartupSource, String), &StartupEntry> =
@@ -577,6 +599,12 @@ pub fn diff_baselines(
     let mut suspicious = Vec::new();
 
     for (key, entry) in &curr_map {
+        // FYPOS's own verified scheduled task is never flagged as new, modified (e.g. after an
+        // upgrade replaces fypos-daemon.exe), or suspicious. Look-alikes fail is_trusted_task
+        // and continue through normal diff & suspicious checks.
+        if is_trusted_task(entry) {
+            continue;
+        }
         match base_map.get(key) {
             None => {
                 let reasons = assess_suspicious_entry(entry, ctx);
@@ -628,9 +656,49 @@ pub fn diff_baselines(
     }
 }
 
-/// Return `true` if `entry` is FYPOS's own scheduled task pointing strictly to the installed,
-/// admin-only `fypos-daemon.exe --daemon`.
-pub fn is_trusted_fypos_task(entry: &StartupEntry) -> bool {
+/// Strictly split a command line into `(executable_path, trimmed_args)` for trust verification.
+///
+/// Rejects unmatched quotes or non-`.exe` unquoted prefixes.
+fn split_command_and_args(command: &str) -> Option<(String, String)> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(after_open) = trimmed.strip_prefix('"') {
+        let close_idx = after_open.find('"')?;
+        let exe = after_open[..close_idx].trim();
+        if exe.is_empty() {
+            return None;
+        }
+        let rest = after_open[close_idx + 1..].trim();
+        return Some((exe.to_string(), rest.to_string()));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let exe_pos = lower.find(".exe")?;
+    let end = exe_pos + 4;
+    let boundary_ok = end == trimmed.len() || trimmed[end..].starts_with(char::is_whitespace);
+    if !boundary_ok {
+        return None;
+    }
+    let exe = trimmed[..end].trim();
+    let rest = trimmed[end..].trim();
+    if exe.is_empty() {
+        return None;
+    }
+    Some((exe.to_string(), rest.to_string()))
+}
+
+fn normalize_for_exact_compare(raw: &str) -> String {
+    let s = raw.trim().replace('/', "\\");
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    stripped.to_ascii_lowercase()
+}
+
+/// Testable core of [`is_trusted_fypos_task`] accepting a custom protected-install path check.
+pub fn is_trusted_fypos_task_with_path_check(
+    entry: &StartupEntry,
+    is_protected_install_exe: impl Fn(&Path) -> bool,
+) -> bool {
     if entry.source != StartupSource::ScheduledTask {
         return false;
     }
@@ -638,19 +706,41 @@ pub fn is_trusted_fypos_task(entry: &StartupEntry) -> bool {
     if !clean_name.eq_ignore_ascii_case("fypos") {
         return false;
     }
-    let exe = entry
-        .target_path
-        .as_deref()
-        .or(entry.executable_path.as_deref());
-    let Some(exe_str) = exe else {
+    let Some((cmd_exe, cmd_args)) = split_command_and_args(&entry.command) else {
         return false;
     };
-    let has_daemon_flag = entry.command.to_ascii_lowercase().contains("--daemon")
-        || entry
-            .arguments
-            .as_deref()
-            .is_some_and(|a| a.to_ascii_lowercase().contains("--daemon"));
-    has_daemon_flag && crate::config::is_installed_fypos_daemon_path(Path::new(exe_str))
+    let norm_cmd_exe = normalize_for_exact_compare(&cmd_exe);
+    if let Some(ep) = entry.executable_path.as_deref() {
+        if normalize_for_exact_compare(ep) != norm_cmd_exe {
+            return false;
+        }
+    }
+    if let Some(tp) = entry.target_path.as_deref() {
+        if normalize_for_exact_compare(tp) != norm_cmd_exe {
+            return false;
+        }
+    }
+    let args_ok = match entry
+        .arguments
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => cmd_args.eq_ignore_ascii_case("--daemon"),
+        Some(extra) => cmd_args.is_empty() && extra.eq_ignore_ascii_case("--daemon"),
+    };
+    if !args_ok {
+        return false;
+    }
+    let clean_path = cmd_exe.trim().replace('/', "\\");
+    let clean_path = clean_path.strip_prefix(r"\\?\").unwrap_or(&clean_path);
+    is_protected_install_exe(Path::new(clean_path))
+}
+
+/// Return `true` if `entry` is FYPOS's own scheduled task pointing strictly to the installed,
+/// admin-only `fypos-daemon.exe` invoked with exact argument `--daemon`.
+pub fn is_trusted_fypos_task(entry: &StartupEntry) -> bool {
+    is_trusted_fypos_task_with_path_check(entry, crate::config::is_installed_fypos_daemon_path)
 }
 
 /// Normalize a startup executable path before checking existence or folder permissions:
@@ -829,7 +919,8 @@ fn assess_suspicious_entry_inner(
     let clean_name = entry.name.trim().trim_start_matches(['\\', '/']);
     if entry.source == StartupSource::ScheduledTask && clean_name.eq_ignore_ascii_case("fypos") {
         reasons.push(
-            "FYPOS task does not point to an installed, admin-only fypos-daemon.exe".to_string(),
+            "FYPOS task does not match the installed, admin-only fypos-daemon.exe --daemon command"
+                .to_string(),
         );
     }
     let expanded_cmd = ctx.expand_env(&entry.command);
