@@ -212,11 +212,11 @@ impl InstallState {
 
 /// Query whether the `FYPOS` scheduled task or a legacy `FYPOS` Windows service is installed.
 pub fn detect_install_state() -> InstallState {
-    let task_installed = std::process::Command::new("schtasks")
+    let task_installed = fypos_core::silent_command("schtasks")
         .args(["/Query", "/TN", "FYPOS"])
         .output()
         .is_ok_and(|o| o.status.success());
-    let service_installed = std::process::Command::new("sc")
+    let service_installed = fypos_core::silent_command("sc")
         .args(["query", "FYPOS"])
         .output()
         .is_ok_and(|o| o.status.success());
@@ -300,7 +300,7 @@ pub fn start_daemon_elevated_blocking() -> Result<String> {
     let exe = daemon_exe()?;
 
     // Check whether the Windows service exists before invoking `sc start` under UAC.
-    let service_exists = std::process::Command::new("sc")
+    let service_exists = fypos_core::silent_command("sc")
         .args(["query", "FYPOS"])
         .output()
         .is_ok_and(|o| o.status.success());
@@ -311,7 +311,7 @@ pub fn start_daemon_elevated_blocking() -> Result<String> {
     }
 
     // Check whether the scheduled task exists before invoking `schtasks /Run`.
-    let task_exists = std::process::Command::new("schtasks")
+    let task_exists = fypos_core::silent_command("schtasks")
         .args(["/Query", "/TN", "FYPOS"])
         .output()
         .is_ok_and(|o| o.status.success());

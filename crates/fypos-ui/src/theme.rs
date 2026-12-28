@@ -153,6 +153,9 @@ pub fn install_fonts(ctx: &egui::Context) {
 pub fn apply_fypos_theme(ctx: &egui::Context) {
     install_fonts(ctx);
 
+    // Always force dark theme regardless of Windows light/dark mode preference.
+    ctx.set_theme(egui::Theme::Dark);
+
     let mut visuals = Visuals::dark();
 
     visuals.dark_mode = true;
@@ -201,9 +204,8 @@ pub fn apply_fypos_theme(ctx: &egui::Context) {
     visuals.selection.bg_fill = SELECTED_BG;
     visuals.selection.stroke = Stroke::new(1.0_f32, TEAL_LINE);
 
-    ctx.set_visuals(visuals);
-
-    let mut style = (*ctx.style()).clone();
+    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
+    style.visuals = visuals;
     style.text_styles = [
         (
             egui::TextStyle::Heading,
@@ -229,7 +231,11 @@ pub fn apply_fypos_theme(ctx: &egui::Context) {
     .into();
     style.spacing.item_spacing = Vec2::new(8.0_f32, 8.0_f32);
     style.spacing.button_padding = Vec2::new(14.0_f32, 8.0_f32);
-    ctx.set_style(style);
+
+    // Apply the FYPOS dark style to BOTH themes so even if anything queries Theme::Light
+    // (e.g. during an OS ThemeChanged event), text and surfaces remain readable.
+    ctx.set_style_of(egui::Theme::Dark, style.clone());
+    ctx.set_style_of(egui::Theme::Light, style);
 }
 
 pub fn load_window_icon() -> Option<egui::IconData> {
@@ -1174,5 +1180,40 @@ mod tests {
         let mut err = AppNotice::error("Failed", Some("code 5".to_string()));
         err.created_at = std::time::Instant::now() - std::time::Duration::from_secs(3600);
         assert!(!err.is_expired(), "errors must stay until dismissed");
+    }
+
+    #[test]
+    fn apply_fypos_theme_forces_dark_even_with_system_light_mode() {
+        let ctx = egui::Context::default();
+        let light_input = egui::RawInput {
+            system_theme: Some(egui::Theme::Light),
+            ..Default::default()
+        };
+        let _ = ctx.run(light_input.clone(), |ctx| {
+            apply_fypos_theme(ctx);
+        });
+        // Run a second frame with system_theme = Light to verify egui stays locked to Dark.
+        let _ = ctx.run(light_input, |ctx| {
+            assert_eq!(ctx.theme(), egui::Theme::Dark);
+            assert!(ctx.style().visuals.dark_mode);
+            assert_eq!(ctx.style().visuals.panel_fill, BG);
+            assert_eq!(ctx.style().visuals.widgets.inactive.fg_stroke.color, TEXT_PRIMARY);
+        });
+
+        assert_eq!(ctx.theme(), egui::Theme::Dark);
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            let style = ctx.style_of(theme);
+            assert!(
+                style.visuals.dark_mode,
+                "{theme:?} style must have dark_mode=true"
+            );
+            assert_eq!(style.visuals.panel_fill, BG);
+            assert_eq!(style.visuals.window_fill, BG);
+            assert_eq!(style.visuals.widgets.inactive.fg_stroke.color, TEXT_PRIMARY);
+            assert_eq!(
+                style.visuals.widgets.noninteractive.fg_stroke.color,
+                TEXT_PRIMARY
+            );
+        }
     }
 }

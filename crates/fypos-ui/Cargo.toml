@@ -6,12 +6,16 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-eframe.workspace = true
+eframe = { workspace = true, features = ["glow", "wgpu"] }
 egui.workspace = true
 fypos-core.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"] }
+pollster = "0.4"
 rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "23", default-features = false, features = ["dx12", "wgsl"] }

@@ -1,9 +1,13 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! FYPOS background daemon / Windows Service entrypoint.
 //!
 //! Supported modes:
 //! - Default (no flags): run under the Windows Service Control Manager (`windows-service`).
-//! - `--daemon`: headless background mode for elevated Scheduled Tasks (no console input).
+//! - `--daemon`: headless background mode for elevated Scheduled Tasks (no console window).
+//! - `--stop`: cleanly stop the running daemon and its ETW trace session.
 //! - `--console`: run interactively as a standalone elevated CLI process (press Enter to stop).
+//! - `--dry-run`: log "would freeze" only without suspending or firewall-blocking processes.
 //! - `--test-fire`: safely verify decoy detection, suspension, logging, and resume using a
 //!   harmless child process and temporary file (bypasses live ETW and does not add firewall rules).
 
@@ -15,8 +19,8 @@ mod updater;
 use anyhow::{Context, Result};
 use fypos_core::config::{
     is_current_process_elevated, is_symlink_or_reparse, lock_down_data_dir, resolve_spec_path,
-    CONFIG_PATH, DAEMON_STATUS_PATH, DATA_DIR, DECOY_COMMANDS_DIR, DECOY_MANIFEST_PATH,
-    DECOY_STATUS_PATH, EVENTS_LOG_PATH, QUARANTINE_DIR,
+    silent_command, CONFIG_PATH, DAEMON_LOG_PATH, DAEMON_STATUS_PATH, DATA_DIR, DECOY_COMMANDS_DIR,
+    DECOY_MANIFEST_PATH, DECOY_STATUS_PATH, EVENTS_LOG_PATH, QUARANTINE_DIR,
 };
 use fypos_core::{
     can_always_allow_event, diff_baselines, is_valid_sha256_hex, looks_like_absolute_windows_path,
@@ -42,12 +46,321 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SERVICE_NAME: &str = "FYPOS";
 const SINGLE_INSTANCE_MUTEX: &str = "Global\\FYPOS-Daemon-SingleInstance";
+const SHUTDOWN_EVENT_NAME: &str = "Global\\FYPOS-Daemon-Shutdown";
+const DAEMON_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 const RELOAD_POLL_INTERVAL: Duration = Duration::from_millis(350);
 const STATUS_WRITE_INTERVAL: Duration = Duration::from_secs(2);
 const DECOY_VERIFY_INTERVAL: Duration = Duration::from_secs(15);
 
+static DAEMON_LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static CONSOLE_SHUTDOWN_FLAG: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// Append a timestamped line to `path` (best-effort, rotating to `<path>.old` when `max_bytes` is reached).
+fn append_log_line_to(path: &Path, max_bytes: u64, level: &str, message: &str) {
+    if is_symlink_or_reparse(path) {
+        return;
+    }
+    if let Ok(meta) = fs::metadata(path) {
+        if meta.len() >= max_bytes {
+            let rotated = path.with_extension("log.old");
+            let _ = fs::remove_file(&rotated);
+            let _ = fs::rename(path, &rotated);
+        }
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let ts = now_utc_iso8601();
+        let pid = std::process::id();
+        let _ = writeln!(file, "[{ts}] [PID {pid}] [{level}] {message}");
+    }
+}
+
+/// Append a timestamped line to `C:\ProgramData\FYPOS\daemon.log` (best-effort, rotates at 5 MB).
+fn log_daemon(level: &str, message: &str) {
+    let _guard = DAEMON_LOG_LOCK.lock().ok();
+    append_log_line_to(Path::new(DAEMON_LOG_PATH), DAEMON_LOG_MAX_BYTES, level, message);
+}
+
+/// On Windows release builds (`windows_subsystem = "windows"`), attach to the parent
+/// terminal so `--dry-run`, `--console`, `--help`, and other CLI flags still print output
+/// without opening a new console window when launched headless or from Task Scheduler.
+#[cfg(windows)]
+fn attach_parent_console_if_needed(args: &[String]) {
+    let is_service = args.is_empty();
+    let is_pure_daemon = args.iter().any(|a| a == "--daemon")
+        && !args.iter().any(|a| a == "--dry-run" || a == "--console");
+    if is_service || is_pure_daemon {
+        return;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+        fn SetStdHandle(n_std_handle: u32, h_handle: isize) -> i32;
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const std::ffi::c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: isize,
+        ) -> isize;
+    }
+
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+    const INVALID_HANDLE: isize = -1;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const OPEN_EXISTING: u32 = 3;
+
+    let is_valid = |h: isize| h != 0 && h != INVALID_HANDLE;
+    let out_valid = unsafe { is_valid(GetStdHandle(STD_OUTPUT_HANDLE)) };
+    let err_valid = unsafe { is_valid(GetStdHandle(STD_ERROR_HANDLE)) };
+    let in_valid = unsafe { is_valid(GetStdHandle(STD_INPUT_HANDLE)) };
+    if out_valid && err_valid && in_valid {
+        return;
+    }
+
+    if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } == 0 {
+        return;
+    }
+
+    if !out_valid || !err_valid {
+        let conout: Vec<u16> = "CONOUT$\0".encode_utf16().collect();
+        let h_out = unsafe {
+            CreateFileW(
+                conout.as_ptr(),
+                GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                0,
+            )
+        };
+        if is_valid(h_out) {
+            if !out_valid {
+                unsafe {
+                    SetStdHandle(STD_OUTPUT_HANDLE, h_out);
+                }
+            }
+            if !err_valid {
+                unsafe {
+                    SetStdHandle(STD_ERROR_HANDLE, h_out);
+                }
+            }
+        }
+    }
+    if !in_valid {
+        let conin: Vec<u16> = "CONIN$\0".encode_utf16().collect();
+        let h_in = unsafe {
+            CreateFileW(
+                conin.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                0,
+            )
+        };
+        if is_valid(h_in) {
+            unsafe {
+                SetStdHandle(STD_INPUT_HANDLE, h_in);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console_if_needed(_args: &[String]) {}
+
+/// Named manual-reset Windows event allowing `--stop` (installer/uninstaller) to shut down
+/// a running headless daemon gracefully so it stops its ETW session cleanly.
+#[cfg(windows)]
+struct ShutdownEventGuard(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl ShutdownEventGuard {
+    fn create() -> Option<Self> {
+        use windows::core::PCWSTR;
+        use windows::Win32::System::Threading::{CreateEventW, ResetEvent};
+
+        let wide: Vec<u16> = SHUTDOWN_EVENT_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = unsafe { CreateEventW(None, true, false, PCWSTR(wide.as_ptr())) }.ok()?;
+        unsafe {
+            let _ = ResetEvent(handle);
+        }
+        Some(Self(handle))
+    }
+
+    fn is_signaled(&self) -> bool {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::WaitForSingleObject;
+
+        unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ShutdownEventGuard {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::CloseHandle;
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct ShutdownEventGuard;
+
+#[cfg(not(windows))]
+impl ShutdownEventGuard {
+    fn create() -> Option<Self> {
+        Some(Self)
+    }
+
+    fn is_signaled(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(windows)]
+fn signal_shutdown_event() -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenEventW, SetEvent, SYNCHRONIZATION_ACCESS_RIGHTS,
+    };
+
+    const EVENT_MODIFY_STATE: u32 = 0x0002;
+    let wide: Vec<u16> = SHUTDOWN_EVENT_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    match unsafe {
+        OpenEventW(
+            SYNCHRONIZATION_ACCESS_RIGHTS(EVENT_MODIFY_STATE),
+            false,
+            PCWSTR(wide.as_ptr()),
+        )
+    } {
+        Ok(handle) => {
+            let ok = unsafe { SetEvent(handle) }.is_ok();
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            ok
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(windows))]
+fn signal_shutdown_event() -> bool {
+    false
+}
+
+/// Gracefully stop any running `fypos-daemon` instance and ensure the ETW session is stopped.
+fn stop_running_daemon() -> Result<String> {
+    let mut actions = Vec::new();
+    let signalled = signal_shutdown_event();
+    if signalled {
+        actions.push("sent shutdown signal".to_string());
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while is_live_daemon_running() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+
+    if is_live_daemon_running() {
+        let my_pid = std::process::id();
+        let _ = silent_command("taskkill")
+            .args([
+                "/IM",
+                "fypos-daemon.exe",
+                "/F",
+                "/FI",
+                &format!("PID ne {my_pid}"),
+            ])
+            .output();
+        actions.push("terminated remaining daemon process".to_string());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while is_live_daemon_running() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+
+    match etw::stop_etw_session_by_name(etw::TRACE_SESSION_NAME) {
+        Ok(()) => actions.push("stopped ETW session".to_string()),
+        Err(err) => {
+            log_daemon(
+                "WARN",
+                &format!("stop_etw_session_by_name failed during --stop: {err:#}"),
+            );
+            return Err(err);
+        }
+    }
+
+    let _ = fs::remove_file(DAEMON_STATUS_PATH);
+    let summary = if actions.is_empty() {
+        "FYPOS daemon was not running.".to_string()
+    } else {
+        format!("Stopped FYPOS daemon ({}).", actions.join(", "))
+    };
+    log_daemon("INFO", &summary);
+    Ok(summary)
+}
+
+/// Remove only unchanged, non-symlink files explicitly recorded in `decoys_manifest.json`.
+/// Never requires `specs/decoys.toml` so uninstall works even if program files were modified
+/// or missing, and never touches real user files or modified decoys.
+fn remove_unmodified_manifest_decoys(manifest_path: &Path) -> Result<(usize, usize)> {
+    let mut manifest = DecoyManifest::load(manifest_path).unwrap_or_default();
+    if manifest.files.is_empty() {
+        return Ok((0, 0));
+    }
+    let decoy_ids: Vec<String> = manifest
+        .files
+        .values()
+        .map(|f| f.decoy_id.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let manager = DecoyManager::new(DecoySpec::default());
+    let mut removed = 0usize;
+    let mut skipped = 0usize;
+    for id in decoy_ids {
+        if let Ok(report) = manager.remove_decoy(&id, &mut manifest, false) {
+            for o in report.outcomes {
+                match o {
+                    RemoveOutcome::Removed { .. } => removed += 1,
+                    RemoveOutcome::SkippedModified { .. } => skipped += 1,
+                    RemoveOutcome::AlreadyMissing { .. } => {}
+                }
+            }
+        }
+    }
+    manifest.save(manifest_path)?;
+    if manifest.files.is_empty() {
+        let _ = fs::remove_file(DECOY_RESTORE_STATE_PATH);
+    }
+    Ok((removed, skipped))
+}
 
 #[cfg(windows)]
 fn install_console_ctrl_handler() {
@@ -767,14 +1080,45 @@ fn write_error_file(path: &Path, err_msg: &str) {
 fn main() -> Result<()> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let (error_file, args) = extract_error_file_arg(&raw_args);
+    attach_parent_console_if_needed(&args);
     let res = dispatch_cli(&args);
-    if let (Err(ref err), Some(ref path)) = (&res, &error_file) {
-        write_error_file(path, &format!("{err:#}"));
+    if let Err(ref err) = res {
+        log_daemon("ERROR", &format!("{err:#}"));
+        if let Some(ref path) = error_file {
+            write_error_file(path, &format!("{err:#}"));
+        }
     }
     res
 }
 
 fn dispatch_cli(args: &[String]) -> Result<()> {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("FYPOS daemon v{}", env!("CARGO_PKG_VERSION"));
+        println!("Usage: fypos-daemon.exe [FLAG]");
+        println!("  --daemon              Run headless background monitor (no window)");
+        println!("  --dry-run             Run in dry-run mode (log 'would freeze' only)");
+        println!("  --console             Run interactively in current terminal");
+        println!("  --stop                Stop the running daemon and ETW session");
+        println!("  --test-fire           Run harmless responder self-check");
+        println!("  --emergency-resume    Resume all frozen processes and clear firewall rules");
+        println!("  --uninstall-autostart Remove scheduled task and legacy Windows service");
+        println!("  --uninstall-all       Remove unchanged planted decoys and autostart entries");
+        println!("  --version, -V         Print version");
+        return Ok(());
+    }
+
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("fypos-daemon {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
+    if args.iter().any(|a| a == "--stop") {
+        ensure_admin("--stop")?;
+        let summary = stop_running_daemon()?;
+        eprintln!("{summary}");
+        return Ok(());
+    }
+
     if args.first().map(String::as_str) == Some("--test-fire-child") {
         let target = args
             .get(1)
@@ -832,12 +1176,25 @@ fn dispatch_cli(args: &[String]) -> Result<()> {
         let decoy = args.get(4).map(String::as_str).unwrap_or("unknown");
         Config::ensure_data_dirs()?;
         let log_store = LogStore::new(EVENTS_LOG_PATH);
-        let fw_removed =
+        let outcome =
             responder::resume_process_verified(pid, exe_path, start_time, decoy, &log_store)?;
         lock_down_data_dir(DATA_DIR)?;
-        eprintln!(
-            "Allowed once: resumed PID {pid} ({exe_path}) and verified running. Firewall rule removed: {fw_removed}."
-        );
+        match outcome {
+            responder::ResumeVerifiedOutcome::Resumed { firewall_removed } => {
+                let msg = format!(
+                    "Allowed once: resumed PID {pid} ({exe_path}) and verified running. Firewall rule removed: {firewall_removed}."
+                );
+                log_daemon("INFO", &msg);
+                eprintln!("{msg}");
+            }
+            responder::ResumeVerifiedOutcome::AlreadyExited => {
+                let msg = format!(
+                    "Process already exited (PID {pid}, {exe_path}); marked as ended."
+                );
+                log_daemon("INFO", &msg);
+                eprintln!("[INFO] {msg}");
+            }
+        }
         return Ok(());
     }
 
@@ -908,26 +1265,73 @@ fn dispatch_cli(args: &[String]) -> Result<()> {
         Config::ensure_data_dirs()?;
         let log_store = LogStore::new(EVENTS_LOG_PATH);
         if req.resume_live && req.pid > 0 {
-            let info = responder::resolve_process_info(req.pid);
-            if !responder::pid_matches_expected_path(info.exe_path.as_deref(), &req.exe_path) {
-                anyhow::bail!(
-                    "PID {} no longer matches '{}'; refusing to resume",
-                    req.pid,
-                    req.exe_path
+            if responder::is_pid_exited(req.pid) {
+                log_daemon(
+                    "INFO",
+                    &format!(
+                        "Process already exited (PID {}, {}); skipping resume and completing Always allow.",
+                        req.pid, req.exe_path
+                    ),
                 );
-            }
-            if let Some(expected_start) = req.process_start_time {
-                if info.creation_time != Some(expected_start) {
-                    anyhow::bail!("PID {} start time changed; refusing to resume", req.pid);
+            } else {
+                let info = responder::resolve_process_info(req.pid);
+                if !responder::pid_matches_expected_path(info.exe_path.as_deref(), &req.exe_path) {
+                    if responder::is_pid_exited(req.pid) {
+                        log_daemon(
+                            "INFO",
+                            &format!(
+                                "Process already exited (PID {}, {}); skipping resume and completing Always allow.",
+                                req.pid, req.exe_path
+                            ),
+                        );
+                    } else {
+                        anyhow::bail!(
+                            "PID {} no longer matches '{}'; refusing to resume",
+                            req.pid,
+                            req.exe_path
+                        );
+                    }
+                } else if let Some(expected_start) = req.process_start_time {
+                    if info.creation_time != Some(expected_start) {
+                        if responder::is_pid_exited(req.pid) {
+                            log_daemon(
+                                "INFO",
+                                &format!(
+                                    "Process already exited (PID {}, {}); skipping resume and completing Always allow.",
+                                    req.pid, req.exe_path
+                                ),
+                            );
+                        } else {
+                            anyhow::bail!(
+                                "PID {} start time changed; refusing to resume",
+                                req.pid
+                            );
+                        }
+                    } else {
+                        responder::resume_process(req.pid)?;
+                        if !fypos_core::is_process_alive_matching(
+                            req.pid,
+                            &req.exe_path,
+                            req.process_start_time,
+                        ) && !responder::is_pid_exited(req.pid)
+                        {
+                            anyhow::bail!(
+                                "PID {} is no longer running after resume attempt",
+                                req.pid
+                            );
+                        }
+                    }
+                } else {
+                    responder::resume_process(req.pid)?;
+                    if !fypos_core::is_process_alive_matching(
+                        req.pid,
+                        &req.exe_path,
+                        req.process_start_time,
+                    ) && !responder::is_pid_exited(req.pid)
+                    {
+                        anyhow::bail!("PID {} is no longer running after resume attempt", req.pid);
+                    }
                 }
-            }
-            responder::resume_process(req.pid)?;
-            if !fypos_core::is_process_alive_matching(
-                req.pid,
-                &req.exe_path,
-                req.process_start_time,
-            ) {
-                anyhow::bail!("PID {} is no longer running after resume attempt", req.pid);
             }
         }
         apply_always_allow_state(&req, Path::new(CONFIG_PATH), &log_store)?;
@@ -1207,28 +1611,40 @@ fn dispatch_cli(args: &[String]) -> Result<()> {
 
     if args.first().map(String::as_str) == Some("--uninstall-all") {
         ensure_admin("--uninstall-all")?;
-        let manifest = DecoyManifest::load(DECOY_MANIFEST_PATH).unwrap_or_default();
-        let decoy_ids: Vec<String> = manifest
-            .files
-            .values()
-            .map(|f| f.decoy_id.clone())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        if !decoy_ids.is_empty() {
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            let cfg = Config::load(CONFIG_PATH).unwrap_or_default();
-            let env = DecoyCommandEnvelope {
-                id: format!("uninstall-{}-{nonce}", std::process::id()),
-                command: DecoyCommand::RemoveAll { decoy_ids },
-                custom_decoy_paths: cfg.custom_decoy_paths,
-            };
-            handle_decoy_cmd_cli(env)?;
+        if is_live_daemon_running() {
+            let manifest = DecoyManifest::load(DECOY_MANIFEST_PATH).unwrap_or_default();
+            let decoy_ids: Vec<String> = manifest
+                .files
+                .values()
+                .map(|f| f.decoy_id.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if !decoy_ids.is_empty() {
+                let nonce = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                let cfg = Config::load(CONFIG_PATH).unwrap_or_default();
+                let env = DecoyCommandEnvelope {
+                    id: format!("uninstall-{}-{nonce}", std::process::id()),
+                    command: DecoyCommand::RemoveAll { decoy_ids },
+                    custom_decoy_paths: cfg.custom_decoy_paths,
+                };
+                handle_decoy_cmd_cli(env)?;
+            }
+        } else {
+            let (removed, skipped) =
+                remove_unmodified_manifest_decoys(Path::new(DECOY_MANIFEST_PATH))?;
+            let msg = format!(
+                "Removed {removed} unchanged decoy file(s); skipped {skipped} modified/symlinked file(s)."
+            );
+            log_daemon("INFO", &msg);
+            eprintln!("{msg}");
         }
         let summary = uninstall_autostart_admin()?;
+        let _ = fs::remove_file(DAEMON_STATUS_PATH);
+        log_daemon("INFO", &summary);
         eprintln!("{summary}");
         return Ok(());
     }
@@ -1299,7 +1715,7 @@ fn prune_entry_from_disk_snapshots(entry: &StartupEntry) {
 fn startup_entry_exists(entry: &StartupEntry) -> bool {
     use fypos_core::StartupSource;
     match entry.source {
-        StartupSource::RegistryHkcuRun => Command::new("reg")
+        StartupSource::RegistryHkcuRun => silent_command("reg")
             .args([
                 "query",
                 r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
@@ -1308,7 +1724,7 @@ fn startup_entry_exists(entry: &StartupEntry) -> bool {
             ])
             .output()
             .is_ok_and(|o| o.status.success()),
-        StartupSource::RegistryHkcuRunOnce => Command::new("reg")
+        StartupSource::RegistryHkcuRunOnce => silent_command("reg")
             .args([
                 "query",
                 r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce",
@@ -1317,7 +1733,7 @@ fn startup_entry_exists(entry: &StartupEntry) -> bool {
             ])
             .output()
             .is_ok_and(|o| o.status.success()),
-        StartupSource::RegistryHklmRun => Command::new("reg")
+        StartupSource::RegistryHklmRun => silent_command("reg")
             .args([
                 "query",
                 r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
@@ -1326,7 +1742,7 @@ fn startup_entry_exists(entry: &StartupEntry) -> bool {
             ])
             .output()
             .is_ok_and(|o| o.status.success()),
-        StartupSource::RegistryHklmRunOnce => Command::new("reg")
+        StartupSource::RegistryHklmRunOnce => silent_command("reg")
             .args([
                 "query",
                 r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce",
@@ -1338,7 +1754,7 @@ fn startup_entry_exists(entry: &StartupEntry) -> bool {
         StartupSource::StartupFolderUser | StartupSource::StartupFolderProgramData => {
             Path::new(&entry.command).exists()
         }
-        StartupSource::ScheduledTask => Command::new("schtasks")
+        StartupSource::ScheduledTask => silent_command("schtasks")
             .args(["/Query", "/TN", &entry.name])
             .output()
             .is_ok_and(|o| o.status.success()),
@@ -1355,7 +1771,7 @@ fn is_not_found_tool_error(msg: &str) -> bool {
 }
 
 fn delete_reg_value_admin(key: &str, value_name: &str) -> Result<()> {
-    let out = Command::new("reg")
+    let out = silent_command("reg")
         .args(["delete", key, "/v", value_name, "/f"])
         .output()
         .context("failed to run reg.exe")?;
@@ -1399,7 +1815,7 @@ fn disable_startup_entry_admin(entry: &StartupEntry) -> Result<()> {
             fs::remove_file(p).with_context(|| format!("failed to remove {}", p.display()))
         }
         StartupSource::ScheduledTask => {
-            let out = Command::new("schtasks")
+            let out = silent_command("schtasks")
                 .args(["/Change", "/TN", &entry.name, "/DISABLE"])
                 .output()
                 .context("failed to run schtasks.exe")?;
@@ -1427,12 +1843,12 @@ fn uninstall_autostart_admin() -> Result<String> {
     let mut errors = Vec::new();
 
     // Remove scheduled task if present.
-    let task_exists = Command::new("schtasks")
+    let task_exists = silent_command("schtasks")
         .args(["/Query", "/TN", SERVICE_NAME])
         .output()
         .is_ok_and(|o| o.status.success());
     if task_exists {
-        let out = Command::new("schtasks")
+        let out = silent_command("schtasks")
             .args(["/Delete", "/TN", SERVICE_NAME, "/F"])
             .output()
             .context("failed to run schtasks.exe")?;
@@ -1448,13 +1864,13 @@ fn uninstall_autostart_admin() -> Result<String> {
     }
 
     // Clean up any legacy FYPOS Windows Service if present.
-    let service_exists = Command::new("sc")
+    let service_exists = silent_command("sc")
         .args(["query", SERVICE_NAME])
         .output()
         .is_ok_and(|o| o.status.success());
     if service_exists {
-        let _ = Command::new("sc").args(["stop", SERVICE_NAME]).output();
-        let out = Command::new("sc")
+        let _ = silent_command("sc").args(["stop", SERVICE_NAME]).output();
+        let out = silent_command("sc")
             .args(["delete", SERVICE_NAME])
             .output()
             .context("failed to run sc.exe")?;
@@ -1485,6 +1901,10 @@ fn load_whitelist_resolved() -> Result<(PathBuf, WhitelistSpec)> {
 
 fn report_whitelist_error(err: &str, log_store: &LogStore, notifications_enabled: bool) {
     tracing::error!(error = %err, "whitelist load failed; disabling process suspension");
+    log_daemon(
+        "ERROR",
+        &format!("Whitelist failed to load — freezing disabled for safety: {err}"),
+    );
     eprintln!("[FYPOS ERROR] Whitelist failed to load — freezing is disabled for safety: {err}");
     let record = EventRecord {
         timestamp: now_utc_iso8601(),
@@ -1511,6 +1931,7 @@ struct LiveRuntime {
     manifest_path: PathBuf,
     state: Arc<RwLock<responder::RuntimeState>>,
     index: Arc<RwLock<etw::DecoyPathIndex>>,
+    armed_count: Arc<std::sync::atomic::AtomicUsize>,
     responder: Arc<responder::Responder>,
     log_store: LogStore,
     config_stamp: responder::FileStamp,
@@ -1586,7 +2007,9 @@ impl LiveRuntime {
         );
         initial_state.allowed_programs = config.allowed_programs.clone();
         let state = Arc::new(RwLock::new(initial_state));
-        let index = Arc::new(RwLock::new(etw::DecoyPathIndex::from_manifest(&manifest)));
+        let built_index = etw::DecoyPathIndex::from_manifest(&manifest);
+        let armed_count = Arc::new(std::sync::atomic::AtomicUsize::new(built_index.len()));
+        let index = Arc::new(RwLock::new(built_index));
         let responder = Arc::new(
             responder::Responder::new_shared(
                 Arc::clone(&state),
@@ -1606,8 +2029,8 @@ impl LiveRuntime {
             });
         let initial_events_len = log_store.read_all().map(|e| e.len()).unwrap_or(0);
 
-        let initial_allowed_statuses = verify_allowed_programs(&config.allowed_programs);
-
+        // Defer SHA-256 verification of allowed programs until after ETW monitoring starts
+        // so sign-in protection comes online immediately.
         Self {
             config_stamp: responder::FileStamp::of(&config_path),
             manifest_stamp: responder::FileStamp::of(&manifest_path),
@@ -1618,11 +2041,12 @@ impl LiveRuntime {
             manifest_path,
             state,
             index,
+            armed_count,
             responder,
             log_store,
             auto_update_enabled: config.auto_update_enabled,
             notifications_enabled: config.notifications_enabled,
-            allowed_program_statuses: initial_allowed_statuses,
+            allowed_program_statuses: std::collections::BTreeMap::new(),
         }
     }
 
@@ -1675,6 +2099,8 @@ impl LiveRuntime {
                     if let Ok(mut idx) = self.index.write() {
                         *idx = new_idx;
                     }
+                    self.armed_count
+                        .store(count, std::sync::atomic::Ordering::Relaxed);
                     tracing::info!(decoys = count, "reloaded decoys_manifest.json");
                 }
                 Err(err) => {
@@ -1784,9 +2210,84 @@ fn run_event_loop(
     shutdown_rx: mpsc::Receiver<()>,
     _instance_guard: SingleInstanceGuard,
 ) -> Result<()> {
+    let startup_t0 = Instant::now();
+    let lock_t0 = Instant::now();
     Config::ensure_data_dirs_locked().with_context(|| {
         format!("failed to lock down {DATA_DIR} ACLs; refusing to run with unsafe permissions")
     })?;
+    let lock_ms = lock_t0.elapsed().as_millis();
+
+    let shutdown_event = ShutdownEventGuard::create();
+    log_daemon(
+        "INFO",
+        &format!(
+            "FYPOS daemon v{} event loop starting (monitoring={}, decoys={})",
+            env!("CARGO_PKG_VERSION"),
+            runtime.monitoring_enabled(),
+            runtime
+                .armed_count
+                .load(std::sync::atomic::Ordering::Relaxed)
+        ),
+    );
+
+    let mut monitor: Option<etw::EtwMonitor> = None;
+    let mut last_etw_error: Option<String> = None;
+    let sync_monitor = |runtime: &LiveRuntime,
+                        monitor: &mut Option<etw::EtwMonitor>,
+                        last_etw_error: &mut Option<String>| {
+        if runtime.monitoring_enabled() {
+            if monitor.is_none() {
+                let etw_t0 = Instant::now();
+                match etw::EtwMonitor::start_with_recovery(
+                    Arc::clone(&runtime.index),
+                    Arc::clone(&runtime.armed_count),
+                    Arc::clone(&runtime.responder),
+                    true,
+                ) {
+                    Ok(m) => {
+                        let etw_ms = etw_t0.elapsed().as_millis();
+                        let decoys = runtime
+                            .armed_count
+                            .load(std::sync::atomic::Ordering::Relaxed);
+                        log_daemon(
+                            "INFO",
+                            &format!(
+                                "ETW file monitor started (decoys={decoys}, etw_start_ms={etw_ms})"
+                            ),
+                        );
+                        *monitor = Some(m);
+                        *last_etw_error = None;
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        log_daemon("ERROR", &format!("Failed to start ETW monitor: {msg}"));
+                        eprintln!("[FYPOS ERROR] Failed to start ETW monitor: {msg}");
+                        tracing::error!(error = %msg, "failed to start ETW monitor");
+                        *last_etw_error = Some(msg);
+                    }
+                }
+            }
+        } else {
+            if let Some(m) = monitor.take() {
+                log_daemon("INFO", "Monitoring disabled; stopping ETW monitor");
+                let _ = m.stop();
+            }
+            *last_etw_error = None;
+        }
+    };
+
+    // Start ETW monitoring BEFORE slow initial scans/hashing so there is no protection gap
+    // right after sign-in.
+    sync_monitor(&runtime, &mut monitor, &mut last_etw_error);
+    write_daemon_status(&runtime, monitor.is_some(), last_etw_error.as_deref());
+    log_daemon(
+        "INFO",
+        &format!(
+            "Monitoring startup finished (active={}, lock_ms={lock_ms}, total_startup_ms={})",
+            monitor.is_some(),
+            startup_t0.elapsed().as_millis()
+        ),
+    );
 
     notify::ensure_toast_app_id_registered();
     spawn_update_check(runtime.auto_update_enabled, runtime.notifications_enabled);
@@ -1899,7 +2400,8 @@ fn run_event_loop(
     };
 
     // Process any commands queued before daemon start, restore missing armed decoys, and
-    // publish initial decoy verification status.
+    // publish initial decoy/allowed-program verification status (after ETW is already live).
+    let verify_t0 = Instant::now();
     process_pending_decoy_commands(
         Path::new(DECOY_COMMANDS_DIR),
         &runtime.manifest_path,
@@ -1909,38 +2411,14 @@ fn run_event_loop(
     runtime.reload_if_changed();
     check_and_restore(&runtime.manifest_path);
     refresh_decoy_status(&runtime.manifest_path);
-
-    let mut monitor: Option<etw::EtwMonitor> = None;
-    let mut last_etw_error: Option<String> = None;
-    let sync_monitor = |runtime: &LiveRuntime,
-                        monitor: &mut Option<etw::EtwMonitor>,
-                        last_etw_error: &mut Option<String>| {
-        if runtime.monitoring_enabled() {
-            if monitor.is_none() {
-                match etw::EtwMonitor::start_with_recovery(
-                    Arc::clone(&runtime.index),
-                    Arc::clone(&runtime.responder),
-                    true,
-                ) {
-                    Ok(m) => {
-                        *monitor = Some(m);
-                        *last_etw_error = None;
-                    }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        eprintln!("[FYPOS ERROR] Failed to start ETW monitor: {msg}");
-                        tracing::error!(error = %msg, "failed to start ETW monitor");
-                        *last_etw_error = Some(msg);
-                    }
-                }
-            }
-        } else {
-            if let Some(m) = monitor.take() {
-                let _ = m.stop();
-            }
-            *last_etw_error = None;
-        }
-    };
+    runtime.refresh_allowed_program_statuses();
+    log_daemon(
+        "INFO",
+        &format!(
+            "Initial verification complete (verify_ms={})",
+            verify_t0.elapsed().as_millis()
+        ),
+    );
 
     sync_monitor(&runtime, &mut monitor, &mut last_etw_error);
     write_daemon_status(&runtime, monitor.is_some(), last_etw_error.as_deref());
@@ -1949,13 +2427,19 @@ fn run_event_loop(
     let mut prev_manifest_stamp = runtime.manifest_stamp.clone();
 
     loop {
-        if CONSOLE_SHUTDOWN_FLAG.load(std::sync::atomic::Ordering::SeqCst) {
+        if CONSOLE_SHUTDOWN_FLAG.load(std::sync::atomic::Ordering::SeqCst)
+            || shutdown_event.as_ref().is_some_and(|e| e.is_signaled())
+        {
+            log_daemon("INFO", "Shutdown signal received; exiting event loop");
             break;
         }
         match shutdown_rx.recv_timeout(RELOAD_POLL_INTERVAL) {
             Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {
-                if CONSOLE_SHUTDOWN_FLAG.load(std::sync::atomic::Ordering::SeqCst) {
+                if CONSOLE_SHUTDOWN_FLAG.load(std::sync::atomic::Ordering::SeqCst)
+                    || shutdown_event.as_ref().is_some_and(|e| e.is_signaled())
+                {
+                    log_daemon("INFO", "Shutdown signal received; exiting event loop");
                     break;
                 }
                 let ran_cmd = process_pending_decoy_commands(
@@ -1994,13 +2478,16 @@ fn run_event_loop(
     }
 
     if let Some(m) = monitor {
+        log_daemon("INFO", "Stopping ETW session");
         eprintln!("Stopping ETW session...");
         if let Err(err) = m.stop() {
+            log_daemon("WARN", &format!("Failed to stop ETW session cleanly: {err}"));
             tracing::warn!(%err, "failed to stop ETW session cleanly on exit");
             eprintln!("[FYPOS WARN] Failed to stop ETW session cleanly: {err}");
         }
     }
     let _ = fs::remove_file(DAEMON_STATUS_PATH);
+    log_daemon("INFO", "FYPOS daemon stopped cleanly");
     Ok(())
 }
 
@@ -2009,9 +2496,9 @@ fn run_daemon(dry_run: bool) -> Result<()> {
     let guard = SingleInstanceGuard::acquire(SINGLE_INSTANCE_MUTEX)?;
     install_console_ctrl_handler();
     if dry_run {
-        eprintln!(
-            "[FYPOS DRY-RUN] Logging 'would freeze' only — NO processes will be suspended or firewall-blocked."
-        );
+        let msg = "[FYPOS DRY-RUN] Logging 'would freeze' only — NO processes will be suspended or firewall-blocked.";
+        log_daemon("INFO", msg);
+        eprintln!("{msg}");
     }
     let runtime = LiveRuntime::load(
         PathBuf::from(CONFIG_PATH),
@@ -2042,9 +2529,9 @@ fn run_console(dry_run: bool) -> Result<()> {
         .unwrap_or_else(|| "OK".to_string());
 
     if dry_run {
-        eprintln!(
-            "[FYPOS DRY-RUN] Logging 'would freeze' only — NO processes will be suspended or firewall-blocked."
-        );
+        let msg = "[FYPOS DRY-RUN] Logging 'would freeze' only — NO processes will be suspended or firewall-blocked.";
+        log_daemon("INFO", msg);
+        eprintln!("{msg}");
     }
     eprintln!(
         "FYPOS daemon starting in console mode (monitoring={}, dry_run={}, whitelist={}, decoys={})",
@@ -2628,5 +3115,76 @@ mod tests {
             "ERROR: The specified task name \"FYPOSTest\" does not exist in the system."
         ));
         assert!(!is_not_found_tool_error("ERROR: Access is denied."));
+    }
+
+    #[test]
+    fn remove_unmodified_manifest_decoys_preserves_modified_and_real_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "fypos-uninstall-decoys-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let untouched = dir.join("decoy_untouched.txt");
+        let untouched_bytes = b"FYPOS_UNTOUCHED_DECOY";
+        fs::write(&untouched, untouched_bytes).unwrap();
+
+        let modified = dir.join("decoy_modified.txt");
+        fs::write(&modified, b"USER_EDITED_THIS").unwrap();
+
+        let real_file = dir.join("real_user_file.txt");
+        fs::write(&real_file, b"REAL_USER_DATA").unwrap();
+
+        let manifest_path = dir.join("decoys_manifest.json");
+        let mut manifest = DecoyManifest::default();
+        manifest.insert(PlantedFile {
+            decoy_id: "home-passwords".to_string(),
+            role: "password-list".to_string(),
+            path: untouched.to_string_lossy().to_string(),
+            sha256: sha256_hex(untouched_bytes),
+            planted_at: "2026-12-28T00:00:00Z".to_string(),
+        });
+        manifest.insert(PlantedFile {
+            decoy_id: "home-passwords".to_string(),
+            role: "password-list".to_string(),
+            path: modified.to_string_lossy().to_string(),
+            sha256: sha256_hex(b"ORIGINAL_DECOY_BYTES"),
+            planted_at: "2026-12-28T00:00:00Z".to_string(),
+        });
+        manifest.save(&manifest_path).unwrap();
+
+        let (removed, skipped) = remove_unmodified_manifest_decoys(&manifest_path).unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(skipped, 1);
+        assert!(!untouched.exists(), "unchanged decoy must be removed");
+        assert!(modified.exists(), "modified file must be preserved");
+        assert!(real_file.exists(), "untracked real file must be preserved");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_log_rotates_when_exceeding_max_bytes() {
+        let dir = std::env::temp_dir().join(format!("fypos-log-rotate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let log_path = dir.join("daemon.log");
+        let rotated_path = dir.join("daemon.log.old");
+
+        // Write enough lines with a small threshold to trigger rotation.
+        for i in 0..20 {
+            append_log_line_to(&log_path, 256, "INFO", &format!("message number {i:03} padding padding"));
+        }
+
+        assert!(log_path.exists());
+        assert!(rotated_path.exists(), "expected rotated daemon.log.old");
+        let active_len = fs::metadata(&log_path).unwrap().len();
+        let old_len = fs::metadata(&rotated_path).unwrap().len();
+        assert!(active_len < 512, "active log should stay bounded: {active_len}");
+        assert!(old_len >= 256, "rotated log should hold previous chunk: {old_len}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

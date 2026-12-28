@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! Portable FYPOS configuration GUI built with `egui` / `eframe` (no webview).
 //!
 //! Communicates exclusively through `C:\ProgramData\FYPOS\` state and external CLI actions,
@@ -16,8 +18,9 @@ use eframe::egui::{self, Color32, Margin, RichText, Rounding, Stroke, TextureHan
 use fypos_core::{
     classify_protection_state, count_live_held_processes, resolve_spec_path,
     AllowedProgramFileStatus, Config, DaemonStatus, DecoyManifest, DecoySpec, LogStore,
-    ProtectionState, StartupBaseline, StartupDiff, CONFIG_PATH, DAEMON_STATUS_PATH,
-    DECOY_MANIFEST_PATH, EVENTS_LOG_PATH, STARTUP_BASELINE_PATH, STARTUP_DIFF_PATH,
+    ProtectionState, StartupBaseline, StartupDiff, CONFIG_PATH, DAEMON_LOG_PATH,
+    DAEMON_STATUS_PATH, DECOY_MANIFEST_PATH, EVENTS_LOG_PATH, STARTUP_BASELINE_PATH,
+    STARTUP_DIFF_PATH,
 };
 use std::collections::BTreeMap;
 #[cfg(debug_assertions)]
@@ -148,7 +151,7 @@ struct FyposApp {
 }
 
 impl FyposApp {
-    fn new(cc: &eframe::CreationContext<'_>, cli: CliArgs) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, cli: &CliArgs) -> Self {
         apply_fypos_theme(&cc.egui_ctx);
         #[cfg(debug_assertions)]
         if let Some(ppp) = cli.scale {
@@ -272,7 +275,7 @@ impl FyposApp {
             if cli.show_uninstalled {
                 decoys_tab.set_show_uninstalled(true);
             }
-            if let Some(q) = cli.search {
+            if let Some(q) = cli.search.clone() {
                 decoys_tab.set_search(q);
             }
             if cli.preview_advanced {
@@ -358,7 +361,7 @@ impl FyposApp {
             settings_tab,
             config,
             #[cfg(debug_assertions)]
-            screenshot: cli.screenshot.map(|output_path| ScreenshotRequest {
+            screenshot: cli.screenshot.clone().map(|output_path| ScreenshotRequest {
                 output_path,
                 frames_waited: 0,
                 requested: false,
@@ -510,7 +513,7 @@ impl FyposApp {
                 self.daemon_start_rx = None;
                 match result {
                     Ok(msg) => {
-                        self.app_notice = Some(AppNotice::success(msg.clone()));
+                        // Keep the amber "Starting" banner until the daemon actually reports ready.
                         self.daemon_start_banner = DaemonStartBanner::Starting {
                             started_at: Instant::now(),
                             message: msg,
@@ -525,7 +528,9 @@ impl FyposApp {
         }
 
         if let DaemonStartBanner::Starting { started_at, .. } = &self.daemon_start_banner {
-            if matches!(
+            if !self.config.monitoring_enabled {
+                self.daemon_start_banner = DaemonStartBanner::Idle;
+            } else if matches!(
                 self.protection_state,
                 ProtectionState::Protected | ProtectionState::NoDecoysArmed
             ) {
@@ -536,10 +541,17 @@ impl FyposApp {
                 self.daemon_start_banner = DaemonStartBanner::Idle;
             } else if self.daemon_start_rx.is_none() && started_at.elapsed() >= DAEMON_START_TIMEOUT
             {
-                let msg = "FYPOS daemon did not report ready within 12 seconds. Check Settings or run Test Fire.";
+                let mut detail = format!(
+                    "FYPOS daemon did not report ready within {} seconds. Check Settings or run Test Fire.",
+                    DAEMON_START_TIMEOUT.as_secs()
+                );
+                if let Some(tail) = read_daemon_log_tail(DAEMON_LOG_PATH, 8) {
+                    detail.push_str("\n\nRecent daemon.log:\n");
+                    detail.push_str(&tail);
+                }
                 self.app_notice = Some(AppNotice::error(
                     "Couldn't start protection: the daemon did not respond in time.",
-                    Some(msg.to_string()),
+                    Some(detail),
                 ));
                 self.daemon_start_banner = DaemonStartBanner::Idle;
             }
@@ -1176,26 +1188,236 @@ fn parse_cli_args() -> CliArgs {
     }
 }
 
-fn main() -> eframe::Result<()> {
-    let cli = parse_cli_args();
-    // Register AppUserModelId with PNG IconUri for dev runs too so Windows Toasts show the icon.
-    let icon_path = fypos_core::resolve_toast_icon_png();
-    let _ = fypos_core::register_app_user_model_id("FYPOS", "FYPOS", icon_path.as_deref());
+fn read_daemon_log_tail(path: &str, max_lines: usize) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let start = lines.len().saturating_sub(max_lines);
+    Some(lines[start..].join("\n"))
+}
+
+fn build_viewport(size: Vec2) -> egui::ViewportBuilder {
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([cli.size.x, cli.size.y])
+        .with_inner_size([size.x, size.y])
         .with_min_inner_size([840.0_f32, 540.0_f32]);
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(icon);
     }
+    viewport
+}
 
-    let options = eframe::NativeOptions {
-        viewport,
+#[cfg(windows)]
+fn build_wgpu_options(force_software: bool) -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup};
+    use std::sync::Arc;
+
+    let backends = wgpu::Backends::DX12;
+    if !force_software {
+        return WgpuConfiguration {
+            wgpu_setup: WgpuSetup::CreateNew {
+                supported_backends: backends,
+                power_preference: wgpu::PowerPreference::LowPower,
+                device_descriptor: Arc::new(|adapter| wgpu::DeviceDescriptor {
+                    label: Some("fypos-ui"),
+                    required_limits: wgpu::Limits::downlevel_defaults()
+                        .using_resolution(adapter.limits()),
+                    ..Default::default()
+                }),
+            },
+            ..Default::default()
+        };
+    }
+
+    // Explicit WARP / software fallback adapter for VMs with 3D acceleration disabled.
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends,
         ..Default::default()
-    };
+    });
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        compatible_surface: None,
+        force_fallback_adapter: true,
+    }));
+    if let Some(adapter) = adapter {
+        let device_res = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("fypos-ui-software"),
+                required_limits: wgpu::Limits::downlevel_defaults()
+                    .using_resolution(adapter.limits()),
+                ..Default::default()
+            },
+            None,
+        ));
+        if let Ok((device, queue)) = device_res {
+            return WgpuConfiguration {
+                wgpu_setup: WgpuSetup::Existing {
+                    instance: Arc::new(instance),
+                    adapter: Arc::new(adapter),
+                    device: Arc::new(device),
+                    queue: Arc::new(queue),
+                },
+                ..Default::default()
+            };
+        }
+    }
 
+    WgpuConfiguration {
+        wgpu_setup: WgpuSetup::CreateNew {
+            supported_backends: backends,
+            power_preference: wgpu::PowerPreference::LowPower,
+            device_descriptor: Arc::new(|adapter| wgpu::DeviceDescriptor {
+                label: Some("fypos-ui"),
+                required_limits: wgpu::Limits::downlevel_defaults()
+                    .using_resolution(adapter.limits()),
+                ..Default::default()
+            }),
+        },
+        ..Default::default()
+    }
+}
+
+#[cfg(windows)]
+fn show_fatal_message_box(title: &str, message: &str) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(
+            hwnd: isize,
+            lp_text: *const u16,
+            lp_caption: *const u16,
+            u_type: u32,
+        ) -> i32;
+    }
+
+    const MB_OK: u32 = 0x0000_0000;
+    const MB_ICONERROR: u32 = 0x0000_0010;
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let msg_w: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        MessageBoxW(0, msg_w.as_ptr(), title_w.as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+
+#[cfg(not(windows))]
+fn show_fatal_message_box(title: &str, message: &str) {
+    eprintln!("{title}: {message}");
+}
+
+fn try_run_renderer(
+    label: &str,
+    options: eframe::NativeOptions,
+    cli: &CliArgs,
+) -> std::result::Result<(), String> {
+    let cli_copy = CliArgs {
+        screen: cli.screen,
+        size: cli.size,
+        #[cfg(debug_assertions)]
+        screenshot: cli.screenshot.clone(),
+        #[cfg(debug_assertions)]
+        show_uninstalled: cli.show_uninstalled,
+        #[cfg(debug_assertions)]
+        search: cli.search.clone(),
+        #[cfg(debug_assertions)]
+        scale: cli.scale,
+        #[cfg(debug_assertions)]
+        preview_allowed: cli.preview_allowed,
+        #[cfg(debug_assertions)]
+        preview_advanced: cli.preview_advanced,
+        #[cfg(debug_assertions)]
+        preview_notice_error: cli.preview_notice_error,
+        #[cfg(debug_assertions)]
+        preview_notice_success: cli.preview_notice_success,
+        #[cfg(debug_assertions)]
+        preview_notice_alert: cli.preview_notice_alert,
+        #[cfg(debug_assertions)]
+        preview_startup: cli.preview_startup,
+        #[cfg(debug_assertions)]
+        preview_home_startup_alert: cli.preview_home_startup_alert,
+    };
     eframe::run_native(
         "FYPOS",
         options,
-        Box::new(move |cc| Ok(Box::new(FyposApp::new(cc, cli)))),
+        Box::new(move |cc| Ok(Box::new(FyposApp::new(cc, &cli_copy)))),
     )
+    .map_err(|e| format!("{label}: {e}"))
+}
+
+fn main() {
+    let cli = parse_cli_args();
+    // Register AppUserModelId with PNG IconUri for dev runs too so Windows Toasts show the icon.
+    let icon_path = fypos_core::resolve_toast_icon_png();
+    let _ = fypos_core::register_app_user_model_id("FYPOS", "FYPOS", icon_path.as_deref());
+
+    let forced = std::env::var("FYPOS_RENDERER")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase());
+    let mut errors: Vec<String> = Vec::new();
+
+    let want_glow = forced.as_deref().is_none_or(|f| f == "glow");
+    if want_glow {
+        let options = eframe::NativeOptions {
+            viewport: build_viewport(cli.size),
+            renderer: eframe::Renderer::Glow,
+            run_and_return: true,
+            ..Default::default()
+        };
+        match try_run_renderer("OpenGL (glow)", options, &cli) {
+            Ok(()) => return,
+            Err(err) => {
+                eprintln!("[FYPOS WARN] {err}; trying Direct3D 12 fallback...");
+                errors.push(err);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let want_wgpu = forced.as_deref().is_none_or(|f| f == "wgpu");
+        if want_wgpu {
+            let options = eframe::NativeOptions {
+                viewport: build_viewport(cli.size),
+                renderer: eframe::Renderer::Wgpu,
+                wgpu_options: build_wgpu_options(false),
+                run_and_return: true,
+                ..Default::default()
+            };
+            match try_run_renderer("Direct3D 12 (wgpu)", options, &cli) {
+                Ok(()) => return,
+                Err(err) => {
+                    eprintln!("[FYPOS WARN] {err}; trying Direct3D 12 software fallback (WARP)...");
+                    errors.push(err);
+                }
+            }
+        }
+
+        let want_warp = forced.as_deref().is_none_or(|f| f == "warp" || f == "wgpu");
+        if want_warp {
+            let options = eframe::NativeOptions {
+                viewport: build_viewport(cli.size),
+                renderer: eframe::Renderer::Wgpu,
+                wgpu_options: build_wgpu_options(true),
+                run_and_return: true,
+                ..Default::default()
+            };
+            match try_run_renderer("Direct3D 12 Software (WARP)", options, &cli) {
+                Ok(()) => return,
+                Err(err) => {
+                    eprintln!("[FYPOS ERROR] {err}");
+                    errors.push(err);
+                }
+            }
+        }
+    }
+
+    let detail = if errors.is_empty() {
+        "No compatible graphics backend was enabled.".to_string()
+    } else {
+        errors.join("\n")
+    };
+    let msg = format!(
+        "FYPOS could not open its window on this system.\n\nDetails:\n{detail}\n\nTry enabling 3D acceleration or updating your graphics driver."
+    );
+    show_fatal_message_box("FYPOS — Unable to Start", &msg);
+    std::process::exit(1);
 }

@@ -1432,6 +1432,11 @@ impl DecoyManager {
                 continue;
             }
 
+            if crate::config::is_symlink_or_reparse(&path) {
+                outcomes.push(RemoveOutcome::SkippedModified { path });
+                continue;
+            }
+
             let matches_hash = sha256_file(&path)
                 .map(|actual| actual == record.sha256)
                 .unwrap_or(false);

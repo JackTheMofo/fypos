@@ -12,11 +12,12 @@ pub use config::{
     is_current_process_elevated, is_installed_fypos_daemon_path, is_symlink_or_reparse,
     join_windows_args, lock_down_data_dir, normalize_exe_path, quote_windows_arg,
     register_app_user_model_id, resolve_spec_path, resolve_toast_icon_png, run_elevated,
-    validate_elevated_install_path, validate_error_file_path, AllowCheck, AllowedProgram,
-    AllowedProgramFileStatus, Config, DaemonStatus, ProtectionState, SelfCheckStatus, CONFIG_PATH,
-    DAEMON_HEARTBEAT_STALE_SECS, DAEMON_STATUS_PATH, DATA_DIR, DECOY_COMMANDS_DIR,
-    DECOY_MANIFEST_PATH, DECOY_STATUS_PATH, DEFAULT_DECOYS_SPEC_PATH, DEFAULT_WHITELIST_SPEC_PATH,
-    EVENTS_LOG_PATH, MAX_WINDOWS_CMDLINE_CHARS, QUARANTINE_DIR, SELF_CHECK_STATUS_PATH,
+    silent_command, validate_elevated_install_path, validate_error_file_path, AllowCheck,
+    AllowedProgram, AllowedProgramFileStatus, Config, DaemonStatus, ProtectionState,
+    SelfCheckStatus, CONFIG_PATH, DAEMON_HEARTBEAT_STALE_SECS, DAEMON_LOG_PATH, DAEMON_STATUS_PATH,
+    DATA_DIR, DECOY_COMMANDS_DIR, DECOY_MANIFEST_PATH, DECOY_STATUS_PATH,
+    DEFAULT_DECOYS_SPEC_PATH, DEFAULT_WHITELIST_SPEC_PATH, EVENTS_LOG_PATH,
+    MAX_WINDOWS_CMDLINE_CHARS, QUARANTINE_DIR, SELF_CHECK_STATUS_PATH,
 };
 pub use decoys::{
     is_app_dependent_entry, lookup_steam_path, restore_missing_decoys, DecoyCommand,

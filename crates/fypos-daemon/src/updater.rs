@@ -4,10 +4,9 @@
 //! `fypos-daemon` remains lightweight with minimal runtime overhead.
 
 use anyhow::{bail, Context, Result};
-use fypos_core::sha256_file;
+use fypos_core::{sha256_file, silent_command};
 use serde::Deserialize;
 use std::path::Path;
-use std::process::Command;
 
 use crate::notify::Notifier;
 
@@ -71,7 +70,7 @@ impl Updater {
 
         let current = env!("CARGO_PKG_VERSION");
         let url = self.api_url();
-        let output = Command::new("curl.exe")
+        let output = silent_command("curl.exe")
             .args([
                 "-sSL",
                 "--fail",

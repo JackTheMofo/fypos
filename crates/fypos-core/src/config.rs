@@ -14,6 +14,7 @@ pub const DECOY_MANIFEST_PATH: &str = r"C:\ProgramData\FYPOS\decoys_manifest.jso
 pub const DECOY_STATUS_PATH: &str = r"C:\ProgramData\FYPOS\decoy_status.json";
 pub const DECOY_COMMANDS_DIR: &str = r"C:\ProgramData\FYPOS\decoy_commands";
 pub const DAEMON_STATUS_PATH: &str = r"C:\ProgramData\FYPOS\daemon_status.json";
+pub const DAEMON_LOG_PATH: &str = r"C:\ProgramData\FYPOS\daemon.log";
 pub const SELF_CHECK_STATUS_PATH: &str = r"C:\ProgramData\FYPOS\self_check_status.json";
 
 /// Persisted result of the most recent `fypos-daemon --test-fire` self-check.
@@ -518,9 +519,22 @@ fn lock_down_children_no_follow(parent: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Construct a `std::process::Command` that does not flash a console window on Windows
+/// (sets `CREATE_NO_WINDOW` = `0x0800_0000`).
+pub fn silent_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 #[cfg(windows)]
 fn run_checked_tool(program: &str, args: &[String], label: &str) -> Result<()> {
-    let out = std::process::Command::new(program)
+    let out = silent_command(program)
         .args(args)
         .output()
         .with_context(|| format!("failed to invoke {label}: {program} {}", args.join(" ")))?;
@@ -647,7 +661,7 @@ pub fn run_elevated(exe: &Path, args: &[&str], wait: bool) -> Result<()> {
 
     if is_current_process_elevated() {
         if wait {
-            let out = std::process::Command::new(exe)
+            let out = silent_command(exe)
                 .args(args)
                 .output()
                 .with_context(|| format!("failed to run {}", exe.display()))?;
@@ -661,7 +675,7 @@ pub fn run_elevated(exe: &Path, args: &[&str], wait: bool) -> Result<()> {
                 anyhow::bail!("{msg}");
             }
         } else {
-            std::process::Command::new(exe)
+            silent_command(exe)
                 .args(args)
                 .spawn()
                 .with_context(|| format!("failed to spawn {}", exe.display()))?;
@@ -890,7 +904,7 @@ pub fn validate_elevated_install_path(exe_path: &Path) -> Result<(), String> {
 
     #[cfg(windows)]
     {
-        let out = std::process::Command::new("icacls")
+        let out = silent_command("icacls")
             .arg(parent)
             .output()
             .map_err(|e| format!("Could not verify folder permissions with icacls: {e}"))?;

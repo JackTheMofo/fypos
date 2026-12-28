@@ -154,7 +154,7 @@ pub fn restore_startup_backup(backup: &StartupBackup, backup_dir: &Path) -> Resu
             let _ = fs::remove_file(bak_path);
         }
         StartupSource::ScheduledTask => {
-            let status = std::process::Command::new("schtasks")
+            let status = crate::config::silent_command("schtasks")
                 .args(["/Change", "/TN", &entry.name, "/ENABLE"])
                 .status()
                 .context("failed to run schtasks /ENABLE")?;
@@ -170,7 +170,7 @@ pub fn restore_startup_backup(backup: &StartupBackup, backup_dir: &Path) -> Resu
 }
 
 fn restore_reg_value(key: &str, name: &str, command: &str) -> Result<()> {
-    let status = std::process::Command::new("reg")
+    let status = crate::config::silent_command("reg")
         .args(["add", key, "/v", name, "/t", "REG_SZ", "/d", command, "/f"])
         .status()
         .context("failed to run reg.exe add")?;
@@ -619,7 +619,7 @@ pub fn is_admin_only_missing_path(path_str: &str, ctx: &PathContext) -> bool {
                 if crate::config::is_symlink_or_reparse(dir) {
                     return false;
                 }
-                let Ok(out) = std::process::Command::new("icacls").arg(dir).output() else {
+                let Ok(out) = crate::config::silent_command("icacls").arg(dir).output() else {
                     return false;
                 };
                 if !out.status.success() {

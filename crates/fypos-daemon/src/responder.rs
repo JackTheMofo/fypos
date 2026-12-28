@@ -11,14 +11,13 @@
 use anyhow::{anyhow, bail, Context, Result};
 use fypos_core::{
     check_allowed_program, get_process_start_time, is_process_alive_matching, now_utc_iso8601,
-    quarantine_meta_path, sha256_file, verify_authenticode, AllowCheck, AllowedProgram,
-    EventAction, EventRecord, LogStore, PathContext, QuarantineMetadata, SignatureKind,
-    WhitelistSpec, QUARANTINE_DIR,
+    quarantine_meta_path, sha256_file, silent_command, verify_authenticode, AllowCheck,
+    AllowedProgram, EventAction, EventRecord, LogStore, PathContext, QuarantineMetadata,
+    SignatureKind, WhitelistSpec, QUARANTINE_DIR,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -714,7 +713,7 @@ pub fn pid_matches_expected_path(actual_path: Option<&str>, expected_path: &str)
 
 /// Delete all outbound Windows Firewall block rules created by FYPOS (`FYPOS Block ...`).
 pub fn remove_all_fypos_firewall_rules() -> Result<usize> {
-    let out = Command::new("netsh")
+    let out = silent_command("netsh")
         .args(["advfirewall", "firewall", "show", "rule", "name=all"])
         .output()
         .context("failed to enumerate firewall rules via netsh")?;
@@ -724,7 +723,7 @@ pub fn remove_all_fypos_firewall_rules() -> Result<usize> {
     names.dedup();
     let mut removed = 0usize;
     for rule_name in names {
-        let status = Command::new("netsh")
+        let status = silent_command("netsh")
             .args([
                 "advfirewall",
                 "firewall",
@@ -766,7 +765,7 @@ pub fn unblock_executable_outbound(exe_path: &str) -> Result<()> {
         .unwrap_or_else(|| "unknown.exe".to_string());
     let rule_name = format!("FYPOS Block {exe_name}");
 
-    let status = Command::new("netsh")
+    let status = silent_command("netsh")
         .args([
             "advfirewall",
             "firewall",
@@ -784,17 +783,88 @@ pub fn unblock_executable_outbound(exe_path: &str) -> Result<()> {
     Ok(())
 }
 
+/// Result of [`resume_process_verified`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeVerifiedOutcome {
+    /// Process was verified alive/matching, resumed, and `Resumed` event logged.
+    Resumed { firewall_removed: bool },
+    /// Process had already exited; event was marked as ended without error.
+    AlreadyExited,
+}
+
+/// Return `true` only when Windows confirms `pid` no longer exists or has already exited.
+/// Fails safe (`false`) on access denied or unexpected query errors.
+#[cfg(windows)]
+pub fn is_pid_exited(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 || pid == 4 {
+        return false;
+    }
+    match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(handle) => {
+            let mut exit_code = 0u32;
+            let exited = unsafe { GetExitCodeProcess(handle, &mut exit_code) }.is_ok()
+                && exit_code != STILL_ACTIVE.0 as u32;
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            exited
+        }
+        Err(err) => err.code() == ERROR_INVALID_PARAMETER.to_hresult(),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_pid_exited(_pid: u32) -> bool {
+    false
+}
+
 /// Verify that `pid` still belongs to `expected_path` (and `expected_start_time`),
 /// fully resume it, verify threads are running, remove its firewall rule, and log `Resumed`.
+/// If the process has already exited, marks the incident as ended and returns
+/// [`ResumeVerifiedOutcome::AlreadyExited`].
 pub fn resume_process_verified(
     pid: u32,
     expected_path: &str,
     expected_start_time: Option<u64>,
     decoy_touched: &str,
     log_store: &LogStore,
-) -> Result<bool> {
+) -> Result<ResumeVerifiedOutcome> {
+    let exe_name = Path::new(expected_path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| expected_path.to_string());
+    let mark_ended = |store: &LogStore| {
+        let ended_record = EventRecord {
+            timestamp: now_utc_iso8601(),
+            file_path: expected_path.to_string(),
+            sha256: None,
+            parent_process: Some("Process already exited; marked as ended.".to_string()),
+            command_line: None,
+            decoy_touched: decoy_touched.to_string(),
+            action: EventAction::Logged,
+            pid,
+            process_start_time: expected_start_time,
+            process_name: exe_name.clone(),
+        };
+        let _ = store.append(&ended_record);
+    };
+
+    if is_pid_exited(pid) {
+        mark_ended(log_store);
+        return Ok(ResumeVerifiedOutcome::AlreadyExited);
+    }
+
     let info = resolve_process_info(pid);
     if !pid_matches_expected_path(info.exe_path.as_deref(), expected_path) {
+        if is_pid_exited(pid) {
+            mark_ended(log_store);
+            return Ok(ResumeVerifiedOutcome::AlreadyExited);
+        }
         bail!(
             "PID {pid} no longer matches '{expected_path}' (resolved: {:?}); refusing to resume",
             info.exe_path
@@ -802,6 +872,10 @@ pub fn resume_process_verified(
     }
     if let Some(expected_start) = expected_start_time {
         if info.creation_time != Some(expected_start) {
+            if is_pid_exited(pid) {
+                mark_ended(log_store);
+                return Ok(ResumeVerifiedOutcome::AlreadyExited);
+            }
             bail!(
                 "PID {pid} start time changed (expected {expected_start}, got {:?}); refusing to resume",
                 info.creation_time
@@ -812,14 +886,14 @@ pub fn resume_process_verified(
     resume_process(pid)?;
 
     if !is_process_alive_matching(pid, expected_path, expected_start_time) {
+        if is_pid_exited(pid) {
+            mark_ended(log_store);
+            return Ok(ResumeVerifiedOutcome::AlreadyExited);
+        }
         bail!("PID {pid} is no longer running after resume attempt");
     }
 
     let firewall_removed = unblock_executable_outbound(expected_path).is_ok();
-    let exe_name = Path::new(expected_path)
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| expected_path.to_string());
     let record = EventRecord {
         timestamp: now_utc_iso8601(),
         file_path: expected_path.to_string(),
@@ -835,7 +909,7 @@ pub fn resume_process_verified(
     log_store.append(&record).with_context(|| {
         format!("resumed PID {pid}, but failed to append event to events.jsonl")
     })?;
-    Ok(firewall_removed)
+    Ok(ResumeVerifiedOutcome::Resumed { firewall_removed })
 }
 
 /// Verify that `pid` still belongs to `expected_path` before terminating and quarantining.
@@ -884,7 +958,7 @@ pub fn block_executable_outbound(exe_path: &str) -> Result<()> {
         .unwrap_or_else(|| "unknown.exe".to_string());
     let rule_name = format!("FYPOS Block {exe_name}");
 
-    let status = Command::new("netsh")
+    let status = silent_command("netsh")
         .args([
             "advfirewall",
             "firewall",
