@@ -20,6 +20,141 @@ use crate::signature::verify_authenticode;
 pub const STARTUP_BASELINE_PATH: &str = r"C:\ProgramData\FYPOS\startup_baseline.json";
 pub const STARTUP_DIFF_PATH: &str = r"C:\ProgramData\FYPOS\startup_diff.json";
 pub const STARTUP_BACKUP_DIR: &str = r"C:\ProgramData\FYPOS\startup_backups";
+pub const STARTUP_NOTIFY_STATE_PATH: &str = r"C:\ProgramData\FYPOS\startup_notify_state.json";
+
+/// Persisted set of already-notified startup entry signatures so daemon restarts
+/// never re-toast the same new/modified/suspicious entry while changes still notify.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartupNotifyState {
+    #[serde(default)]
+    pub notified_signatures: std::collections::BTreeSet<String>,
+}
+
+impl StartupNotifyState {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("failed to read startup notify state {}", path.display()))?;
+        serde_json::from_str(&raw)
+            .with_context(|| format!("failed to parse startup notify state {}", path.display()))
+    }
+
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
+        write_json_pretty(path.as_ref(), self, "startup notify state")
+    }
+}
+
+/// Stable notification signature for a startup alert (`kind`: `"suspicious"`, `"new"`, or `"modified"`).
+pub fn startup_entry_notify_signature(kind: &str, entry: &StartupEntry) -> String {
+    format!(
+        "{kind}|{:?}|{}|{}|{}",
+        entry.source,
+        entry.name.to_ascii_lowercase(),
+        entry.command,
+        entry.sha256.as_deref().unwrap_or("")
+    )
+}
+
+/// Compute the result of a startup scan without ever silently accepting new entries
+/// into an existing baseline.
+///
+/// - When `accepted_baseline` is `None` (first install), returns `(Some(current), diff)` where
+///   `diff = diff_baselines(current, current, ctx)` so pre-existing suspicious entries are STILL
+///   flagged immediately and nothing becomes `trusted = true`.
+/// - When `accepted_baseline` is `Some(prev)`, returns `(None, diff_baselines(prev, current, ctx))`
+///   so `startup_baseline.json` is never overwritten and new/modified entries stay visible until
+///   the user reviews them.
+pub fn compute_background_startup_scan(
+    accepted_baseline: Option<&StartupBaseline>,
+    current: &StartupBaseline,
+    ctx: &PathContext,
+) -> (Option<StartupBaseline>, StartupDiff) {
+    match accepted_baseline {
+        Some(prev) => (None, diff_baselines(prev, current, ctx)),
+        None => {
+            let mut initial = current.clone();
+            for entry in &mut initial.entries {
+                entry.trusted = false;
+            }
+            let diff = diff_baselines(&initial, &initial, ctx);
+            (Some(initial), diff)
+        }
+    }
+}
+
+/// Determine which startup alerts in `diff` have not yet been notified, update `notify_state`
+/// (pruning resolved signatures so re-added entries notify again), and return
+/// `(entry_name, source_label, reasons)` tuples for toast notifications.
+pub fn collect_unnotified_startup_alerts(
+    diff: &StartupDiff,
+    notify_state: &mut StartupNotifyState,
+) -> (Vec<(String, String, Vec<String>)>, bool) {
+    let mut active_sigs = std::collections::BTreeSet::new();
+    let mut alerts = Vec::new();
+    let mut seen_keys = std::collections::BTreeSet::new();
+    let mut dirty = false;
+
+    for susp in &diff.suspicious {
+        let sig = startup_entry_notify_signature("suspicious", &susp.entry);
+        seen_keys.insert(susp.entry.key());
+        active_sigs.insert(sig.clone());
+        if notify_state.notified_signatures.insert(sig) {
+            dirty = true;
+            alerts.push((
+                susp.entry.name.clone(),
+                susp.entry.source.label().to_string(),
+                susp.reasons.clone(),
+            ));
+        }
+    }
+
+    for entry in &diff.added {
+        if seen_keys.contains(&entry.key()) {
+            continue;
+        }
+        let sig = startup_entry_notify_signature("new", entry);
+        seen_keys.insert(entry.key());
+        active_sigs.insert(sig.clone());
+        if notify_state.notified_signatures.insert(sig) {
+            dirty = true;
+            alerts.push((
+                entry.name.clone(),
+                entry.source.label().to_string(),
+                vec!["new startup entry detected".to_string()],
+            ));
+        }
+    }
+
+    for (_, new_entry) in &diff.modified {
+        if seen_keys.contains(&new_entry.key()) {
+            continue;
+        }
+        let sig = startup_entry_notify_signature("modified", new_entry);
+        seen_keys.insert(new_entry.key());
+        active_sigs.insert(sig.clone());
+        if notify_state.notified_signatures.insert(sig) {
+            dirty = true;
+            alerts.push((
+                new_entry.name.clone(),
+                new_entry.source.label().to_string(),
+                vec!["startup entry changed".to_string()],
+            ));
+        }
+    }
+
+    let before_len = notify_state.notified_signatures.len();
+    notify_state
+        .notified_signatures
+        .retain(|s| active_sigs.contains(s));
+    if notify_state.notified_signatures.len() != before_len {
+        dirty = true;
+    }
+
+    (alerts, dirty)
+}
 
 /// Restorable backup saved before disabling or removing a startup entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

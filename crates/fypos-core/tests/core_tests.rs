@@ -2,7 +2,8 @@ use fypos_core::{
     assess_suspicious_entry, assess_suspicious_entry_with_acl, build_icacls_reset_args,
     build_icacls_root_acl_args, build_takeown_args, can_always_allow_event,
     check_windows_cmdline_len, classify_protection_state, collapse_duplicate_events,
-    decode_task_xml_bytes, diff_baselines, event_display_program_label, extract_executable_path,
+    collect_unnotified_startup_alerts, compute_background_startup_scan, decode_task_xml_bytes,
+    diff_baselines, event_display_program_label, extract_executable_path,
     format_unix_local, icacls_grants_standard_user_write, is_admin_only_missing_path_with_acl,
     is_builtin_windows_task, is_trusted_fypos_task, is_unidentified_event, join_windows_args,
     list_startup_backups, merge_and_prune_baseline, merge_startup_scans,
@@ -14,8 +15,8 @@ use fypos_core::{
     DecoyCommandEnvelope, DecoyEntry, DecoyEntryStatus, DecoyFile, DecoyManager, DecoyManifest,
     DecoyRestoreState, DecoySpec, DecoyStatusSnapshot, EventAction, EventRecord, LogStore,
     PathContext, PlantFileOutcome, ProtectionState, QuarantineMetadata, RemoveOutcome,
-    StartupBaseline, StartupDiff, StartupEntry, StartupSource, VerifyOutcome, WhitelistSpec,
-    MAX_WINDOWS_CMDLINE_CHARS,
+    StartupBaseline, StartupDiff, StartupEntry, StartupNotifyState, StartupSource, VerifyOutcome,
+    WhitelistSpec, MAX_WINDOWS_CMDLINE_CHARS,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -1581,4 +1582,126 @@ C:\CustomDir BUILTIN\Users:(OI)(CI)(M)
     assert!(existing_unverified_reasons
         .iter()
         .any(|r| r.contains("signature could not be verified")));
+}
+
+#[test]
+fn background_startup_scan_preserves_baseline_and_notifies_once_per_entry() {
+    let mut env = std::collections::BTreeMap::new();
+    env.insert("TEMP".to_string(), r"C:\Users\Alice\AppData\Local\Temp".to_string());
+    let ctx = PathContext::with_env(env);
+
+    let clean_entry = StartupEntry {
+        source: StartupSource::RegistryHklmRun,
+        name: "SecurityHealth".to_string(),
+        command: r"C:\Windows\System32\SecurityHealthSystray.exe".to_string(),
+        executable_path: Some(r"C:\Windows\System32\SecurityHealthSystray.exe".to_string()),
+        sha256: Some("1111".to_string()),
+        signature_valid: Some(true),
+        signer: Some("Microsoft Windows".to_string()),
+        target_path: None,
+        arguments: None,
+        trusted: true, // Even if somehow true, first baseline must reset to false.
+    };
+    let preexisting_susp = StartupEntry {
+        source: StartupSource::RegistryHkcuRun,
+        name: "BadPreexisting".to_string(),
+        command: r"C:\Users\Alice\AppData\Local\Temp\bad.exe".to_string(),
+        executable_path: Some(r"C:\Users\Alice\AppData\Local\Temp\bad.exe".to_string()),
+        sha256: Some("2222".to_string()),
+        signature_valid: Some(false),
+        signer: None,
+        target_path: None,
+        arguments: None,
+        trusted: false,
+    };
+
+    // 1. First install (no accepted baseline yet):
+    //    Captures baseline with trusted=false AND still flags preexisting suspicious entries!
+    let first_scan = StartupBaseline {
+        captured_at: "2026-12-28T06:00:00Z".to_string(),
+        entries: vec![clean_entry.clone(), preexisting_susp.clone()],
+    };
+    let (new_base, first_diff) = compute_background_startup_scan(None, &first_scan, &ctx);
+    let accepted = new_base.expect("first scan must return initial baseline");
+    assert!(
+        accepted.entries.iter().all(|e| !e.trusted),
+        "first baseline must never auto-trust entries"
+    );
+    assert_eq!(first_diff.suspicious.len(), 1);
+    assert_eq!(first_diff.suspicious[0].entry.name, "BadPreexisting");
+
+    // First notify pass alerts once for BadPreexisting; repeat pass alerts 0 times.
+    let mut notify_state = StartupNotifyState::default();
+    let (alerts1, dirty1) = collect_unnotified_startup_alerts(&first_diff, &mut notify_state);
+    assert!(dirty1);
+    assert_eq!(alerts1.len(), 1);
+    assert_eq!(alerts1[0].0, "BadPreexisting");
+    let (alerts1_repeat, dirty1_repeat) =
+        collect_unnotified_startup_alerts(&first_diff, &mut notify_state);
+    assert!(!dirty1_repeat);
+    assert!(alerts1_repeat.is_empty());
+
+    // 2. Subsequent background scan with a NEW signed entry:
+    //    NEVER replaces accepted baseline; new entry stays in diff.added across repeated scans!
+    let new_signed = StartupEntry {
+        source: StartupSource::RegistryHkcuRun,
+        name: "NewHelper".to_string(),
+        command: r"C:\Program Files\Helper\helper.exe".to_string(),
+        executable_path: Some(r"C:\Program Files\Helper\helper.exe".to_string()),
+        sha256: Some("3333".to_string()),
+        signature_valid: Some(true),
+        signer: Some("Example Corp".to_string()),
+        target_path: None,
+        arguments: None,
+        trusted: false,
+    };
+    let second_scan = StartupBaseline {
+        captured_at: "2026-12-28T06:15:00Z".to_string(),
+        entries: vec![clean_entry.clone(), preexisting_susp.clone(), new_signed.clone()],
+    };
+    let (maybe_base2, diff2) = compute_background_startup_scan(Some(&accepted), &second_scan, &ctx);
+    assert!(
+        maybe_base2.is_none(),
+        "subsequent background scan must never overwrite accepted baseline"
+    );
+    assert_eq!(diff2.added.len(), 1);
+    assert_eq!(diff2.added[0].name, "NewHelper");
+    assert_eq!(diff2.suspicious.len(), 1);
+
+    // Alerts ONLY for the newly added entry (BadPreexisting already notified).
+    let (alerts2, dirty2) = collect_unnotified_startup_alerts(&diff2, &mut notify_state);
+    assert!(dirty2);
+    assert_eq!(alerts2.len(), 1);
+    assert_eq!(alerts2[0].0, "NewHelper");
+
+    // Third scan with identical state still keeps NewHelper as "new" and notifies 0 times.
+    let (maybe_base3, diff3) = compute_background_startup_scan(Some(&accepted), &second_scan, &ctx);
+    assert!(maybe_base3.is_none());
+    assert_eq!(diff3.added.len(), 1);
+    assert_eq!(diff3.added[0].name, "NewHelper");
+    let (alerts3, dirty3) = collect_unnotified_startup_alerts(&diff3, &mut notify_state);
+    assert!(!dirty3);
+    assert!(alerts3.is_empty());
+
+    // 3. Remove NewHelper and scan -> pruned from notify_state; re-adding notifies again.
+    let removed_scan = StartupBaseline {
+        captured_at: "2026-12-28T06:30:00Z".to_string(),
+        entries: vec![clean_entry, preexisting_susp],
+    };
+    let (_, diff_removed) = compute_background_startup_scan(Some(&accepted), &removed_scan, &ctx);
+    let (alerts_removed, dirty_removed) =
+        collect_unnotified_startup_alerts(&diff_removed, &mut notify_state);
+    assert!(dirty_removed);
+    assert!(alerts_removed.is_empty());
+
+    let (_, diff_readded) = compute_background_startup_scan(Some(&accepted), &second_scan, &ctx);
+    let (alerts_readded, _) = collect_unnotified_startup_alerts(&diff_readded, &mut notify_state);
+    assert_eq!(alerts_readded.len(), 1);
+    assert_eq!(alerts_readded[0].0, "NewHelper");
+
+    // 4. Notify state persists cleanly to disk.
+    let temp = TempDir::new().unwrap();
+    let npath = temp.path().join("startup_notify_state.json");
+    notify_state.save(&npath).unwrap();
+    assert_eq!(StartupNotifyState::load(&npath).unwrap(), notify_state);
 }

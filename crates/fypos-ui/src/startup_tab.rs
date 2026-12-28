@@ -3,8 +3,8 @@
 
 use eframe::egui::{self, RichText, ScrollArea, Stroke};
 use fypos_core::{
-    diff_baselines, format_utc_iso_as_local, is_missing_admin_only_leftover, is_trusted_fypos_task,
-    list_startup_backups, merge_and_prune_baseline, remove_entry_from_snapshots,
+    compute_background_startup_scan, format_utc_iso_as_local, is_missing_admin_only_leftover,
+    is_trusted_fypos_task, list_startup_backups, remove_entry_from_snapshots,
     scan_current_user_startup, scan_system_startup_with_stats, PathContext, StartupBackup,
     StartupBaseline, StartupDiff, StartupEntry, StartupScanRequest, StartupSource,
     STARTUP_BACKUP_DIR, STARTUP_BASELINE_PATH, STARTUP_DIFF_PATH,
@@ -166,17 +166,12 @@ impl StartupTab {
                     // last saved full baseline on disk.
                     let (partial, unreadable_tasks) =
                         scan_system_startup_with_stats(&self.path_ctx);
-                    let (display_base, mut diff) = match &self.baseline {
-                        Some(prev) => {
-                            let pruned = merge_and_prune_baseline(prev, &partial);
-                            let diff = diff_baselines(prev, &pruned, &self.path_ctx);
-                            (pruned, diff)
-                        }
-                        None => {
-                            let diff = diff_baselines(&partial, &partial, &self.path_ctx);
-                            (partial, diff)
-                        }
-                    };
+                    let (new_base, mut diff) = compute_background_startup_scan(
+                        self.baseline.as_ref(),
+                        &partial,
+                        &self.path_ctx,
+                    );
+                    let display_base = new_base.or_else(|| self.baseline.clone()).unwrap_or(partial);
                     diff.unreadable_tasks_count = unreadable_tasks;
                     self.baseline = Some(display_base);
                     self.diff = Some(diff);
@@ -206,7 +201,11 @@ impl StartupTab {
         } else {
             base.entries.push(trusted_entry);
         }
-        let diff = diff_baselines(&base, &base, &self.path_ctx);
+        // Keep any other unreviewed new/modified/suspicious entries visible in diff.
+        let mut diff = self.diff.clone().unwrap_or_default();
+        diff.added.retain(|e| e.key() != target_key);
+        diff.modified.retain(|(_, new_e)| new_e.key() != target_key);
+        diff.suspicious.retain(|s| s.entry.key() != target_key);
         if let Err(err) = crate::elevated::save_startup_scan_elevated(&base, &diff) {
             return Some(classify_admin_error(
                 "update startup baseline",

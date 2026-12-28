@@ -126,6 +126,7 @@ struct FyposApp {
     startup_scanned: bool,
     startup_entry_count: usize,
     suspicious_startup_count: usize,
+    new_startup_count: usize,
     self_check_passed: bool,
     allowed_program_statuses: BTreeMap<String, AllowedProgramFileStatus>,
     last_status_poll: Option<Instant>,
@@ -134,6 +135,7 @@ struct FyposApp {
     restore_state_stamp: FileStamp,
     self_check_stamp: FileStamp,
     startup_baseline_stamp: FileStamp,
+    startup_diff_stamp: FileStamp,
     alerted_paused_restore_ids: Vec<String>,
     daemon_start_banner: DaemonStartBanner,
     daemon_start_rx: Option<Receiver<Result<String, String>>>,
@@ -339,6 +341,7 @@ impl FyposApp {
             startup_scanned: false,
             startup_entry_count: 0,
             suspicious_startup_count: 0,
+            new_startup_count: 0,
             self_check_passed: false,
             allowed_program_statuses: BTreeMap::new(),
             last_status_poll: None,
@@ -347,6 +350,7 @@ impl FyposApp {
             restore_state_stamp: FileStamp::of(fypos_core::DECOY_RESTORE_STATE_PATH),
             self_check_stamp: FileStamp::of(fypos_core::SELF_CHECK_STATUS_PATH),
             startup_baseline_stamp: FileStamp::of(STARTUP_BASELINE_PATH),
+            startup_diff_stamp: FileStamp::of(STARTUP_DIFF_PATH),
             alerted_paused_restore_ids: Vec::new(),
             daemon_start_banner: DaemonStartBanner::Idle,
             daemon_start_rx: None,
@@ -434,8 +438,12 @@ impl FyposApp {
             changed = true;
         }
         let new_baseline_stamp = FileStamp::of(STARTUP_BASELINE_PATH);
-        if new_baseline_stamp != self.startup_baseline_stamp {
+        let new_diff_stamp = FileStamp::of(STARTUP_DIFF_PATH);
+        if new_baseline_stamp != self.startup_baseline_stamp
+            || new_diff_stamp != self.startup_diff_stamp
+        {
             self.startup_baseline_stamp = new_baseline_stamp;
+            self.startup_diff_stamp = new_diff_stamp;
             self.startup_tab.reload();
             changed = true;
         }
@@ -449,8 +457,14 @@ impl FyposApp {
             .map(|events| count_live_held_processes(&events))
             .unwrap_or(0);
         let baseline = StartupBaseline::load(STARTUP_BASELINE_PATH).ok();
-        let suspicious_startup_count = StartupDiff::load(STARTUP_DIFF_PATH)
+        let startup_diff = StartupDiff::load(STARTUP_DIFF_PATH).ok();
+        let suspicious_startup_count = startup_diff
+            .as_ref()
             .map(|d| d.suspicious.len())
+            .unwrap_or(0);
+        let new_startup_count = startup_diff
+            .as_ref()
+            .map(|d| d.added.len() + d.modified.len())
             .unwrap_or(0);
         let self_check_passed =
             fypos_core::SelfCheckStatus::load(fypos_core::SELF_CHECK_STATUS_PATH)
@@ -464,6 +478,8 @@ impl FyposApp {
         if self.armed_decoys_count != armed_count
             || self.held_processes_count != held_count
             || self.self_check_passed != self_check_passed
+            || self.suspicious_startup_count != suspicious_startup_count
+            || self.new_startup_count != new_startup_count
         {
             changed = true;
         }
@@ -472,6 +488,7 @@ impl FyposApp {
         self.startup_scanned = baseline.is_some();
         self.startup_entry_count = baseline.map(|b| b.entries.len()).unwrap_or(0);
         self.suspicious_startup_count = suspicious_startup_count;
+        self.new_startup_count = new_startup_count;
         self.self_check_passed = self_check_passed;
         let new_allowed_statuses = status
             .as_ref()
@@ -655,7 +672,7 @@ impl eframe::App for FyposApp {
                 let (state_text, state_col) = sidebar_state_label(
                     &self.protection_state,
                     self.held_processes_count,
-                    self.suspicious_startup_count,
+                    self.suspicious_startup_count + self.new_startup_count,
                 );
                 let footer_h = if collapsed {
                     28.0_f32
@@ -871,7 +888,8 @@ impl eframe::App for FyposApp {
                             held_processes: self.held_processes_count,
                             startup_scanned: self.startup_scanned,
                             startup_entry_count: self.startup_entry_count,
-                            suspicious_startup_count: self.suspicious_startup_count,
+                            suspicious_startup_count: self.suspicious_startup_count
+                                + self.new_startup_count,
                             self_check_passed: self.self_check_passed,
                         };
                         match render_home(

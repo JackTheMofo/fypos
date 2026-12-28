@@ -23,17 +23,19 @@ use fypos_core::config::{
     DECOY_MANIFEST_PATH, DECOY_STATUS_PATH, EVENTS_LOG_PATH, QUARANTINE_DIR,
 };
 use fypos_core::{
-    can_always_allow_event, diff_baselines, is_valid_sha256_hex, looks_like_absolute_windows_path,
-    merge_and_prune_baseline, merge_startup_scans, normalize_exe_path, now_local_date,
-    now_utc_iso8601, quarantine_meta_path, remove_entry_from_snapshots, restore_missing_decoys,
-    restore_startup_backup, save_startup_backup, scan_machine_startup_with_stats, sha256_file,
-    sha256_hex, AllowedProgram, AllowedProgramFileStatus, AlwaysAllowRequest, Config, DaemonStatus,
+    can_always_allow_event, collect_unnotified_startup_alerts, compute_background_startup_scan,
+    is_valid_sha256_hex, looks_like_absolute_windows_path, merge_startup_scans, normalize_exe_path,
+    now_local_date, now_utc_iso8601, quarantine_meta_path, remove_entry_from_snapshots,
+    restore_missing_decoys, restore_startup_backup, save_startup_backup,
+    scan_machine_startup_with_stats, scan_system_startup_with_stats, sha256_file, sha256_hex,
+    AllowedProgram, AllowedProgramFileStatus, AlwaysAllowRequest, Config, DaemonStatus,
     DecoyCommand, DecoyCommandEnvelope, DecoyCommandResult, DecoyEntryStatus, DecoyManager,
     DecoyManifest, DecoyRestoreState, DecoySpec, DecoyStatusSnapshot, EventAction, EventRecord,
     LogStore, PathContext, PlantFileOutcome, QuarantineMetadata, RemoveOutcome, SelfCheckStatus,
-    StartupBackup, StartupBaseline, StartupDiff, StartupEntry, StartupScanBundle,
-    StartupScanRequest, VerifyOutcome, WhitelistSpec, DECOY_RESTORE_STATE_PATH,
+    StartupBackup, StartupBaseline, StartupDiff, StartupEntry, StartupNotifyState,
+    StartupScanBundle, StartupScanRequest, VerifyOutcome, WhitelistSpec, DECOY_RESTORE_STATE_PATH,
     SELF_CHECK_STATUS_PATH, STARTUP_BACKUP_DIR, STARTUP_BASELINE_PATH, STARTUP_DIFF_PATH,
+    STARTUP_NOTIFY_STATE_PATH,
 };
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -51,6 +53,8 @@ const DAEMON_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 const RELOAD_POLL_INTERVAL: Duration = Duration::from_millis(350);
 const STATUS_WRITE_INTERVAL: Duration = Duration::from_secs(2);
 const DECOY_VERIFY_INTERVAL: Duration = Duration::from_secs(15);
+const STARTUP_INITIAL_SCAN_DELAY: Duration = Duration::from_secs(5);
+const STARTUP_AUTO_SCAN_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 static DAEMON_LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static CONSOLE_SHUTDOWN_FLAG: std::sync::atomic::AtomicBool =
@@ -1477,26 +1481,27 @@ fn dispatch_cli(args: &[String]) -> Result<()> {
         }
         let (machine_entries, unreadable_tasks) = scan_machine_startup_with_stats(&scan_ctx);
         let current = merge_startup_scans(req.user_entries, machine_entries);
-        let (baseline, mut diff) = match req.previous_baseline {
-            Some(prev) => {
-                let pruned = merge_and_prune_baseline(&prev, &current);
-                let diff = diff_baselines(&prev, &pruned, &scan_ctx);
-                (pruned, diff)
-            }
-            None => {
-                let diff = diff_baselines(&current, &current, &scan_ctx);
-                (current, diff)
-            }
-        };
+        let accepted_baseline = req
+            .previous_baseline
+            .or_else(|| StartupBaseline::load(STARTUP_BASELINE_PATH).ok());
+        let (new_baseline, mut diff) =
+            compute_background_startup_scan(accepted_baseline.as_ref(), &current, &scan_ctx);
         diff.unreadable_tasks_count = unreadable_tasks;
         Config::ensure_data_dirs()?;
-        baseline.save(STARTUP_BASELINE_PATH)?;
+        let saved_count = if let Some(base) = new_baseline {
+            let len = base.entries.len();
+            base.save(STARTUP_BASELINE_PATH)?;
+            len
+        } else {
+            accepted_baseline.map(|b| b.entries.len()).unwrap_or(0)
+        };
         diff.save(STARTUP_DIFF_PATH)?;
         lock_down_data_dir(DATA_DIR)?;
         eprintln!(
-            "Elevated startup scan saved ({} entries, {} unreadable task item(s)).",
-            baseline.entries.len(),
-            unreadable_tasks
+            "Elevated startup scan saved ({saved_count} baseline entries, {} new, {} modified, {} suspicious, {unreadable_tasks} unreadable task item(s)).",
+            diff.added.len(),
+            diff.modified.len(),
+            diff.suspicious.len()
         );
         return Ok(());
     }
@@ -2164,6 +2169,86 @@ impl LiveRuntime {
     }
 }
 
+fn run_background_startup_scan_once(notifications_enabled: bool) {
+    let t0 = Instant::now();
+    let ctx = PathContext::from_system();
+    let (current, unreadable_tasks) = scan_system_startup_with_stats(&ctx);
+    let accepted = StartupBaseline::load(STARTUP_BASELINE_PATH).ok();
+    let (new_baseline, mut diff) =
+        compute_background_startup_scan(accepted.as_ref(), &current, &ctx);
+    diff.unreadable_tasks_count = unreadable_tasks;
+
+    let initial_baseline = new_baseline.is_some();
+    if let Some(base) = new_baseline {
+        if let Err(err) = base.save(STARTUP_BASELINE_PATH) {
+            log_daemon(
+                "WARN",
+                &format!("Failed to save initial startup baseline: {err:#}"),
+            );
+            return;
+        }
+    }
+    if let Err(err) = diff.save(STARTUP_DIFF_PATH) {
+        log_daemon(
+            "WARN",
+            &format!("Failed to save startup diff: {err:#}"),
+        );
+        return;
+    }
+
+    let mut notify_state = StartupNotifyState::load(STARTUP_NOTIFY_STATE_PATH).unwrap_or_default();
+    let (alerts, state_dirty) = collect_unnotified_startup_alerts(&diff, &mut notify_state);
+    if state_dirty {
+        if let Err(err) = notify_state.save(STARTUP_NOTIFY_STATE_PATH) {
+            log_daemon(
+                "WARN",
+                &format!("Failed to save startup notify state: {err:#}"),
+            );
+        }
+    }
+    let notifier = notify::Notifier::new(notifications_enabled);
+    for (name, source, reasons) in &alerts {
+        notifier.notify_suspicious_startup(name, source, reasons);
+    }
+
+    log_daemon(
+        "INFO",
+        &format!(
+            "Background startup scan complete (initial_baseline={initial_baseline}, entries={}, added={}, modified={}, suspicious={}, unreadable_tasks={unreadable_tasks}, notified={}, scan_ms={})",
+            current.entries.len(),
+            diff.added.len(),
+            diff.modified.len(),
+            diff.suspicious.len(),
+            alerts.len(),
+            t0.elapsed().as_millis()
+        ),
+    );
+}
+
+fn spawn_startup_auto_scan_thread(
+    stop_rx: mpsc::Receiver<()>,
+    notifications_enabled: Arc<std::sync::atomic::AtomicBool>,
+) {
+    std::thread::spawn(move || {
+        // Short initial delay so sign-in disk churn settles and ETW is already live.
+        match stop_rx.recv_timeout(STARTUP_INITIAL_SCAN_DELAY) {
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        loop {
+            if CONSOLE_SHUTDOWN_FLAG.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            let notif = notifications_enabled.load(std::sync::atomic::Ordering::Relaxed);
+            run_background_startup_scan_once(notif);
+            match stop_rx.recv_timeout(STARTUP_AUTO_SCAN_INTERVAL) {
+                Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+    });
+}
+
 fn spawn_update_check(enabled: bool, notifications_enabled: bool) {
     if !enabled {
         return;
@@ -2291,6 +2376,12 @@ fn run_event_loop(
 
     notify::ensure_toast_app_id_registered();
     spawn_update_check(runtime.auto_update_enabled, runtime.notifications_enabled);
+
+    let startup_notifications = Arc::new(std::sync::atomic::AtomicBool::new(
+        runtime.notifications_enabled,
+    ));
+    let (startup_stop_tx, startup_stop_rx) = mpsc::channel::<()>();
+    spawn_startup_auto_scan_thread(startup_stop_rx, Arc::clone(&startup_notifications));
 
     let path_ctx = PathContext::from_system();
     let refresh_decoy_status = |manifest_path: &Path| {
@@ -2449,6 +2540,10 @@ fn run_event_loop(
                     &path_ctx,
                 );
                 runtime.reload_if_changed();
+                startup_notifications.store(
+                    runtime.notifications_enabled,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 let manifest_changed = runtime.manifest_stamp != prev_manifest_stamp;
                 if last_verify.elapsed() >= DECOY_VERIFY_INTERVAL {
                     let restored_or_paused = check_and_restore(&runtime.manifest_path);
@@ -2477,6 +2572,7 @@ fn run_event_loop(
         }
     }
 
+    let _ = startup_stop_tx.send(());
     if let Some(m) = monitor {
         log_daemon("INFO", "Stopping ETW session");
         eprintln!("Stopping ETW session...");
