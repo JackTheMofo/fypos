@@ -21,6 +21,7 @@ use crate::theme::{
 pub enum DecoyState {
     Armed,
     Partial,
+    Protected,
     NotSet,
     Tampered,
 }
@@ -30,6 +31,7 @@ impl DecoyState {
         match self {
             Self::Armed => "Armed",
             Self::Partial => "Partial",
+            Self::Protected => "Protected",
             Self::NotSet => "Not Set",
             Self::Tampered => "Tampered",
         }
@@ -39,10 +41,117 @@ impl DecoyState {
         match self {
             Self::Armed => (OK_FG, OK_BG),
             Self::Partial => (WARN_FG, WARN_BG),
+            Self::Protected => (NEUTRAL_FG, NEUTRAL_BG),
             Self::NotSet => (NEUTRAL_FG, NEUTRAL_BG),
             Self::Tampered => (BAD_FG, BAD_BG),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecoyFileKind {
+    Planted,
+    SkippedRealFile,
+    SkippedLevelDb,
+    NotPlanted,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DecoyFileSummary {
+    planted: usize,
+    skipped_real: usize,
+    skipped_leveldb: usize,
+    not_planted: usize,
+}
+
+impl DecoyFileSummary {
+    fn can_arm_missing(self) -> bool {
+        self.not_planted > 0
+    }
+
+    fn total_skipped(self) -> usize {
+        self.skipped_real + self.skipped_leveldb
+    }
+
+    fn is_all_protected(self) -> bool {
+        self.planted == 0 && self.not_planted == 0 && self.total_skipped() > 0
+    }
+
+    fn summary_text(self) -> Option<String> {
+        if self.is_all_protected() {
+            return Some("protected real files, no decoy possible".to_string());
+        }
+        let mut parts = Vec::new();
+        if self.planted > 0 || self.total_skipped() > 0 {
+            parts.push(format!("{} planted", self.planted));
+        }
+        let skipped = self.total_skipped();
+        if skipped > 0 {
+            parts.push(format!(
+                "{skipped} skipped: real file{}",
+                if skipped == 1 { "" } else { "s" }
+            ));
+        }
+        if self.not_planted > 0 && (self.planted > 0 || skipped > 0) {
+            parts.push(format!("{} not planted", self.not_planted));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(", "))
+        }
+    }
+}
+
+fn companion_embedded_bait_id(decoy_id: &str) -> Option<&'static str> {
+    match decoy_id {
+        "discord" => Some("inner-discord"),
+        "discord-ptb" => Some("inner-discord-ptb"),
+        "discord-canary" => Some("inner-discord-canary"),
+        _ => None,
+    }
+}
+
+fn classify_decoy_file(
+    path: &std::path::Path,
+    manifest: &DecoyManifest,
+    existing_untracked_paths: &std::collections::HashSet<String>,
+    protected_leveldb_paths: &std::collections::HashSet<String>,
+) -> DecoyFileKind {
+    if manifest.get_by_path(path).is_some() {
+        return DecoyFileKind::Planted;
+    }
+    let norm = path.to_string_lossy().to_ascii_lowercase();
+    if existing_untracked_paths.contains(&norm) {
+        DecoyFileKind::SkippedRealFile
+    } else if protected_leveldb_paths.contains(&norm) {
+        DecoyFileKind::SkippedLevelDb
+    } else {
+        DecoyFileKind::NotPlanted
+    }
+}
+
+fn summarize_decoy_files(
+    det: &DetectedDecoy,
+    manifest: &DecoyManifest,
+    existing_untracked_paths: &std::collections::HashSet<String>,
+    protected_leveldb_paths: &std::collections::HashSet<String>,
+) -> DecoyFileSummary {
+    let mut s = DecoyFileSummary::default();
+    for f in &det.resolved_files {
+        match classify_decoy_file(
+            &f.path,
+            manifest,
+            existing_untracked_paths,
+            protected_leveldb_paths,
+        ) {
+            DecoyFileKind::Planted => s.planted += 1,
+            DecoyFileKind::SkippedRealFile => s.skipped_real += 1,
+            DecoyFileKind::SkippedLevelDb => s.skipped_leveldb += 1,
+            DecoyFileKind::NotPlanted => s.not_planted += 1,
+        }
+    }
+    s
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +159,7 @@ struct DecoyRow {
     detected: DetectedDecoy,
     display_name: String,
     state: DecoyState,
+    file_summary: DecoyFileSummary,
     enabled: bool,
     detail_note: Option<String>,
     last_verified_local: Option<String>,
@@ -75,6 +185,7 @@ pub struct DecoysTab {
     include_uninstalled_recommended: bool,
     last_verified_by_id: HashMap<String, String>,
     existing_untracked_paths: std::collections::HashSet<String>,
+    protected_leveldb_paths: std::collections::HashSet<String>,
     paused_restore_ids: Vec<String>,
     last_refresh_local: String,
     recommended_preview: Option<Vec<RecommendedPreviewItem>>,
@@ -102,6 +213,7 @@ impl DecoysTab {
             include_uninstalled_recommended: false,
             last_verified_by_id: HashMap::new(),
             existing_untracked_paths: std::collections::HashSet::new(),
+            protected_leveldb_paths: std::collections::HashSet::new(),
             paused_restore_ids: Vec::new(),
             last_refresh_local: "Never".to_string(),
             recommended_preview: None,
@@ -141,6 +253,11 @@ impl DecoysTab {
             .iter()
             .cloned()
             .collect();
+        self.protected_leveldb_paths = status_snapshot
+            .protected_leveldb_paths
+            .iter()
+            .cloned()
+            .collect();
         let effective_spec = spec_with_overrides(&self.base_spec, &config.custom_decoy_paths);
         let manager = DecoyManager::new(effective_spec);
         let detected = manager.detect_all(&self.path_ctx);
@@ -149,12 +266,31 @@ impl DecoysTab {
         let mut rows = Vec::with_capacity(detected.len());
         for det in detected {
             let tracked = self.manifest.files_for_decoy(&det.id);
+            let file_summary = summarize_decoy_files(
+                &det,
+                &self.manifest,
+                &self.existing_untracked_paths,
+                &self.protected_leveldb_paths,
+            );
             let (state, detail_note, last_verified_local) = if tracked.is_empty() {
-                (
-                    DecoyState::NotSet,
-                    None,
-                    self.last_verified_by_id.get(&det.id).cloned(),
-                )
+                if file_summary.is_all_protected() {
+                    (
+                        DecoyState::Protected,
+                        file_summary.summary_text(),
+                        self.last_verified_by_id.get(&det.id).cloned(),
+                    )
+                } else {
+                    let note = if file_summary.total_skipped() > 0 {
+                        file_summary.summary_text()
+                    } else {
+                        None
+                    };
+                    (
+                        DecoyState::NotSet,
+                        note,
+                        self.last_verified_by_id.get(&det.id).cloned(),
+                    )
+                }
             } else if let Some(st) = status_snapshot.entries.get(&det.id) {
                 let local_ts = format_utc_iso_as_local(&st.verified_at);
                 self.last_verified_by_id
@@ -169,15 +305,16 @@ impl DecoysTab {
                         Some(local_ts),
                     )
                 } else if st.verified < det.resolved_files.len() {
-                    (
-                        DecoyState::Partial,
+                    let note = if file_summary.total_skipped() > 0 {
+                        file_summary.summary_text()
+                    } else {
                         Some(format!(
                             "{}/{} files armed",
                             st.verified,
                             det.resolved_files.len()
-                        )),
-                        Some(local_ts),
-                    )
+                        ))
+                    };
+                    (DecoyState::Partial, note, Some(local_ts))
                 } else {
                     (DecoyState::Armed, None, Some(local_ts))
                 }
@@ -196,6 +333,7 @@ impl DecoysTab {
                 detected: det,
                 display_name,
                 state,
+                file_summary,
                 enabled,
                 detail_note,
                 last_verified_local,
@@ -244,8 +382,10 @@ impl DecoysTab {
                 if self.manifest.get_by_path(&file.path).is_some() {
                     continue;
                 }
-                // Check daemon-reported existing real files — NEVER call `file.path.exists()` in UI.
-                if self.existing_untracked_paths.contains(&norm) {
+                // Check daemon-reported existing real files & protected LevelDB paths.
+                if self.existing_untracked_paths.contains(&norm)
+                    || self.protected_leveldb_paths.contains(&norm)
+                {
                     to_skip_existing.push(file.path.clone());
                 } else {
                     to_create.push(file.path.clone());
@@ -922,30 +1062,65 @@ impl DecoysTab {
                     .max_height(max_paths_h.max(72.0_f32))
                     .show(ui, |ui| {
                         for file in &row.detected.resolved_files {
-                            let path_str = file.path.to_string_lossy();
-                            ui.add(
-                                egui::Label::new(RichText::new(path_str.as_ref()).monospace())
-                                    .wrap(),
+                            let kind = classify_decoy_file(
+                                &file.path,
+                                &this.manifest,
+                                &this.existing_untracked_paths,
+                                &this.protected_leveldb_paths,
                             );
+                            let path_str = file.path.to_string_lossy();
+                            ui.horizontal_wrapped(|ui| {
+                                match kind {
+                                    DecoyFileKind::Planted => {
+                                        badge(ui, "planted", OK_FG, OK_BG);
+                                    }
+                                    DecoyFileKind::SkippedRealFile => {
+                                        badge(ui, "skipped: real file", WARN_FG, WARN_BG);
+                                    }
+                                    DecoyFileKind::SkippedLevelDb => {
+                                        badge(ui, "skipped: LevelDB file", WARN_FG, WARN_BG);
+                                    }
+                                    DecoyFileKind::NotPlanted => {
+                                        badge(ui, "not planted", NEUTRAL_FG, NEUTRAL_BG);
+                                    }
+                                }
+                                let col = match kind {
+                                    DecoyFileKind::Planted => TEXT_PRIMARY,
+                                    DecoyFileKind::SkippedRealFile
+                                    | DecoyFileKind::SkippedLevelDb => WARN_FG,
+                                    DecoyFileKind::NotPlanted => TEXT_MUTED,
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(path_str.as_ref()).monospace().color(col),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                            ui.add_space(2.0_f32);
                         }
                     });
 
                 ui.add_space(12.0_f32);
                 // Only show valid actions for the decoy's current state.
+                // Never offer "Arm" / "Arm missing" when all remaining paths are real/protected files.
                 ui.horizontal_wrapped(|ui| match row.state {
                     DecoyState::NotSet => {
                         if ui.button("Arm").clicked() {
                             *pending_plant = Some(row.detected.id.clone());
                         }
                     }
+                    DecoyState::Protected => {}
                     DecoyState::Armed => {
                         if ui.button("Remove").clicked() {
                             *pending_remove = Some((row.detected.id.clone(), false));
                         }
                     }
                     DecoyState::Partial => {
-                        if ui.button("Arm missing").clicked() {
-                            *pending_plant = Some(row.detected.id.clone());
+                        if row.file_summary.can_arm_missing() {
+                            if ui.button("Arm missing").clicked() {
+                                *pending_plant = Some(row.detected.id.clone());
+                            }
                         }
                         if ui.button("Remove").clicked() {
                             *pending_remove = Some((row.detected.id.clone(), false));
@@ -966,6 +1141,79 @@ impl DecoysTab {
                         }
                     }
                 });
+
+                if row.state == DecoyState::Protected
+                    || (row.state == DecoyState::Partial
+                        && !row.file_summary.can_arm_missing()
+                        && row.file_summary.total_skipped() > 0)
+                {
+                    ui.add_space(6.0_f32);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "All remaining paths are existing real files or LevelDB-managed files and were left untouched.",
+                            )
+                            .color(TEXT_MUTED),
+                        )
+                        .wrap(),
+                    );
+                }
+
+                // Offer optional experimental embedded bait for partial/protected Discord decoys.
+                if matches!(row.state, DecoyState::Partial | DecoyState::Protected)
+                    && row.file_summary.total_skipped() > 0
+                {
+                    if let Some(bait_id) = companion_embedded_bait_id(&row.detected.id) {
+                        if let Some(bait_row) =
+                            this.rows.iter().find(|r| r.detected.id == bait_id)
+                        {
+                            ui.add_space(10.0_f32);
+                            egui::Frame::none()
+                                .fill(crate::theme::BG)
+                                .stroke(Stroke::new(1.0_f32, BORDER))
+                                .rounding(egui::Rounding::same(6.0_f32))
+                                .inner_margin(egui::Margin::same(12.0_f32))
+                                .show(ui, |ui| {
+                                    crate::theme::row_centered_wrapped(ui, |ui| {
+                                        badge(ui, "Experimental", WARN_FG, WARN_BG);
+                                        ui.label(
+                                            RichText::new("Embedded bait").strong(),
+                                        );
+                                    });
+                                    ui.add_space(4.0_f32);
+                                    if bait_row.state == DecoyState::NotSet {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(
+                                                    "Experimental: adds a decoy file inside Discord's own data folder.",
+                                                )
+                                                .color(TEXT_MUTED),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.add_space(6.0_f32);
+                                        if ui.button("Add embedded bait").clicked() {
+                                            *pending_plant = Some(bait_id.to_string());
+                                        }
+                                    } else {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(
+                                                    "Embedded bait is armed inside Discord's data folder.",
+                                                )
+                                                .color(OK_FG),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.add_space(6.0_f32);
+                                        if ui.button("Remove embedded bait").clicked() {
+                                            *pending_remove = Some((bait_id.to_string(), false));
+                                        }
+                                    }
+                                });
+                        }
+                    }
+                }
 
                 if let Some(msg) = &this.status_message {
                     ui.add_space(8.0_f32);
@@ -1144,15 +1392,16 @@ fn is_recommended_eligible(
     is_app_installed: bool,
     include_uninstalled: bool,
 ) -> bool {
+    // Embedded/experimental bait is never added via "Arm recommended".
+    if is_embedded {
+        return false;
+    }
     let is_generic_lure = category == "Files" || category == "Credentials";
     if is_generic_lure {
         return true;
     }
     if !is_default {
         return false;
-    }
-    if is_embedded {
-        return is_app_installed;
     }
     is_app_installed || include_uninstalled
 }
@@ -1162,7 +1411,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recommended_scope_excludes_uninstalled_apps_by_default() {
+    fn recommended_scope_excludes_uninstalled_and_embedded_bait() {
         // Generic credential/file lures always included (including SSH, AWS, Git, Desktop/Docs).
         assert!(is_recommended_eligible(true, "Files", false, false, false));
         assert!(is_recommended_eligible(
@@ -1191,13 +1440,133 @@ mod tests {
 
         // Installed apps included by default.
         assert!(is_recommended_eligible(true, "Apps", false, true, false));
-        assert!(is_recommended_eligible(true, "Browsers", true, true, false));
+        assert!(is_recommended_eligible(
+            true, "Browsers", false, true, false
+        ));
 
-        // Opt-in checkbox includes non-embedded uninstalled honeypots, never uninstalled embedded.
-        assert!(is_recommended_eligible(true, "Wallets", false, false, true));
-        assert!(is_recommended_eligible(true, "Apps", false, false, true));
+        // Embedded bait is NEVER included in "Arm recommended" (even installed or opt-in).
+        assert!(!is_recommended_eligible(true, "Apps", true, true, false));
+        assert!(!is_recommended_eligible(true, "Apps", true, true, true));
+        assert!(!is_recommended_eligible(
+            true, "Browsers", true, true, false
+        ));
         assert!(!is_recommended_eligible(
             true, "Browsers", true, false, true
         ));
+
+        // Opt-in checkbox includes non-embedded uninstalled honeypots.
+        assert!(is_recommended_eligible(true, "Wallets", false, false, true));
+        assert!(is_recommended_eligible(true, "Apps", false, false, true));
+    }
+
+    #[test]
+    fn decoy_file_summary_reports_skipped_real_files_and_gates_arm_missing() {
+        let mut manifest = DecoyManifest::default();
+        manifest.insert(fypos_core::PlantedFile {
+            decoy_id: "discord".to_string(),
+            role: "discord-ldb".to_string(),
+            path: r"C:\Users\Alice\AppData\Roaming\discord\Local Storage\leveldb\000005.ldb"
+                .to_string(),
+            sha256: "abc".to_string(),
+            planted_at: "2026-12-28T00:00:00Z".to_string(),
+        });
+        let mut existing = std::collections::HashSet::new();
+        existing.insert(
+            r"c:\users\alice\appdata\roaming\discord\local storage\leveldb\current".to_string(),
+        );
+        existing.insert(
+            r"c:\users\alice\appdata\roaming\discord\local storage\leveldb\lock".to_string(),
+        );
+        existing.insert(r"c:\users\alice\appdata\roaming\discord\local state".to_string());
+
+        let det = DetectedDecoy {
+            id: "discord".to_string(),
+            category: "Apps".to_string(),
+            kind: "decoy".to_string(),
+            default: true,
+            is_embedded: false,
+            installed_markers: vec![],
+            installed_hosts: vec![],
+            steam_path: None,
+            is_app_installed: true,
+            resolved_files: vec![
+                fypos_core::decoys::ResolvedDecoyFile {
+                    role: "discord-ldb".to_string(),
+                    audit: true,
+                    text: false,
+                    path: PathBuf::from(
+                        r"C:\Users\Alice\AppData\Roaming\discord\Local Storage\leveldb\000005.ldb",
+                    ),
+                },
+                fypos_core::decoys::ResolvedDecoyFile {
+                    role: "leveldb-current".to_string(),
+                    audit: true,
+                    text: false,
+                    path: PathBuf::from(
+                        r"C:\Users\Alice\AppData\Roaming\discord\Local Storage\leveldb\CURRENT",
+                    ),
+                },
+                fypos_core::decoys::ResolvedDecoyFile {
+                    role: "empty".to_string(),
+                    audit: false,
+                    text: false,
+                    path: PathBuf::from(
+                        r"C:\Users\Alice\AppData\Roaming\discord\Local Storage\leveldb\LOCK",
+                    ),
+                },
+                fypos_core::decoys::ResolvedDecoyFile {
+                    role: "discord-local-state".to_string(),
+                    audit: true,
+                    text: false,
+                    path: PathBuf::from(r"C:\Users\Alice\AppData\Roaming\discord\Local State"),
+                },
+            ],
+        };
+
+        let summary = summarize_decoy_files(&det, &manifest, &existing, &std::collections::HashSet::new());
+        assert_eq!(summary.planted, 1);
+        assert_eq!(summary.skipped_real, 3);
+        assert_eq!(summary.not_planted, 0);
+        assert!(!summary.can_arm_missing());
+        assert_eq!(
+            summary.summary_text().as_deref(),
+            Some("1 planted, 3 skipped: real files")
+        );
+        assert_eq!(companion_embedded_bait_id("discord"), Some("inner-discord"));
+        assert_eq!(
+            companion_embedded_bait_id("discord-ptb"),
+            Some("inner-discord-ptb")
+        );
+        assert_eq!(
+            companion_embedded_bait_id("discord-canary"),
+            Some("inner-discord-canary")
+        );
+        assert_eq!(companion_embedded_bait_id("chrome"), None);
+
+        // Removing one real file from existing set makes it plantable again.
+        existing.remove(r"c:\users\alice\appdata\roaming\discord\local state");
+        let summary2 = summarize_decoy_files(&det, &manifest, &existing, &std::collections::HashSet::new());
+        assert_eq!(summary2.not_planted, 1);
+        assert!(summary2.can_arm_missing());
+        assert_eq!(
+            summary2.summary_text().as_deref(),
+            Some("1 planted, 2 skipped: real files, 1 not planted")
+        );
+
+        // All files real or LevelDB-managed with 0 planted -> "protected real files, no decoy possible".
+        let empty_manifest = DecoyManifest::default();
+        let mut ldb_protected = std::collections::HashSet::new();
+        ldb_protected.insert(
+            r"c:\users\alice\appdata\roaming\discord\local storage\leveldb\000005.ldb".to_string(),
+        );
+        existing.insert(r"c:\users\alice\appdata\roaming\discord\local state".to_string());
+        let summary3 =
+            summarize_decoy_files(&det, &empty_manifest, &existing, &ldb_protected);
+        assert!(summary3.is_all_protected());
+        assert!(!summary3.can_arm_missing());
+        assert_eq!(
+            summary3.summary_text().as_deref(),
+            Some("protected real files, no decoy possible")
+        );
     }
 }

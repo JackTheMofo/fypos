@@ -1852,6 +1852,71 @@ mod tests {
     }
 
     #[test]
+    fn allows_signed_discord_and_updater_but_not_spoofed_temp() {
+        let wl = load_real_whitelist();
+        let ctx = windows_ctx();
+
+        for (exe, path) in [
+            (
+                "Discord.exe",
+                r"C:\Users\Alice\AppData\Local\Discord\app-1.0.9165\Discord.exe",
+            ),
+            (
+                "Update.exe",
+                r"C:\Users\Alice\AppData\Local\Discord\Update.exe",
+            ),
+            (
+                "DiscordPTB.exe",
+                r"C:\Users\Alice\AppData\Local\DiscordPTB\app-1.0.1090\DiscordPTB.exe",
+            ),
+            (
+                "DiscordCanary.exe",
+                r"C:\Users\Alice\AppData\Local\DiscordCanary\app-1.0.300\DiscordCanary.exe",
+            ),
+        ] {
+            let decision = evaluate_process_safety(
+                3456,
+                99999,
+                exe,
+                Some(path),
+                Some("Discord Inc."),
+                &wl,
+                &ctx,
+            );
+            assert!(
+                matches!(decision, SafetyDecision::Allow { .. }),
+                "expected Allow for signed {exe} at {path}, got {decision:?}"
+            );
+        }
+
+        // Unsigned or spoofed Discord / Update.exe in %TEMP% must stay Actionable (frozen).
+        for (exe, path, signer) in [
+            (
+                "Discord.exe",
+                r"C:\Users\Alice\AppData\Local\Temp\Discord.exe",
+                None,
+            ),
+            (
+                "Update.exe",
+                r"C:\Users\Alice\AppData\Local\Temp\Update.exe",
+                None,
+            ),
+            (
+                "Discord.exe",
+                r"C:\Users\Alice\AppData\Local\Discord\app-1.0.9165\Discord.exe",
+                None,
+            ),
+        ] {
+            let decision = evaluate_process_safety(3456, 99999, exe, Some(path), signer, &wl, &ctx);
+            assert_eq!(
+                decision,
+                SafetyDecision::Actionable,
+                "expected Actionable for {exe} at {path} signer={signer:?}, got {decision:?}"
+            );
+        }
+    }
+
+    #[test]
     fn fails_safe_when_exe_path_missing() {
         let wl = load_real_whitelist();
         let ctx = windows_ctx();

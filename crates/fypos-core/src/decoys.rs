@@ -795,6 +795,10 @@ pub struct DecoyStatusSnapshot {
     /// (checked by `fypos-daemon` so `fypos-ui` never calls `exists()` on decoy paths).
     #[serde(default)]
     pub existing_untracked_paths: Vec<String>,
+    /// Lowercase normalized paths of candidate LevelDB-managed decoy files inside real app
+    /// LevelDB folders that FYPOS refuses to plant (because LevelDB deletes obsolete files).
+    #[serde(default)]
+    pub protected_leveldb_paths: Vec<String>,
 }
 
 impl DecoyStatusSnapshot {
@@ -922,12 +926,119 @@ pub struct RestoreMissingSummary {
     pub restored: Vec<String>,
     /// Total individual files recreated this cycle.
     pub files_restored: usize,
+    /// Detailed `(decoy_id, path, attempt_number_today)` for every file restored this cycle.
+    pub restored_files: Vec<(String, PathBuf, usize)>,
     /// Decoy IDs that reached the daily deletion limit this cycle and are now awaiting user choice.
     pub newly_paused: Vec<String>,
+    /// Unsafe LevelDB-managed manifest entries dropped instead of restored.
+    pub skipped_unsafe_leveldb: Vec<PathBuf>,
     /// Whether `manifest` was updated.
     pub manifest_dirty: bool,
     /// Whether `restore_state` was updated.
     pub state_dirty: bool,
+}
+
+/// Return `true` when `filename` matches a LevelDB-managed filename that LevelDB's
+/// `RemoveObsoleteFiles()` will delete if it is not referenced in its `MANIFEST-*`.
+///
+/// Note: hyphenated names such as `000000-1.ldb` (embedded bait) do NOT match LevelDB's
+/// `ParseFileName()` numeric SSTable rule and return `false`.
+pub fn is_leveldb_managed_filename(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    if matches!(lower.as_str(), "current" | "lock" | "log" | "log.old") {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("manifest-") {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    if let Some(stem) = lower
+        .strip_suffix(".ldb")
+        .or_else(|| lower.strip_suffix(".sst"))
+        .or_else(|| lower.strip_suffix(".log"))
+    {
+        return !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+/// Return `true` when `dir` is an existing LevelDB directory containing at least one
+/// `CURRENT`, `LOCK`, or `MANIFEST-*` file NOT planted by FYPOS (i.e. owned by a real app
+/// such as Discord, Discord PTB, Discord Canary, Atomic, or a real browser profile).
+pub fn is_real_leveldb_dir(dir: &Path, manifest: &DecoyManifest) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let is_marker = name == "current"
+            || name == "lock"
+            || name
+                .strip_prefix("manifest-")
+                .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()));
+        if is_marker && manifest.get_by_path(&path).is_none() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Return `true` when planting/restoring `path` would place a LevelDB-managed file inside
+/// a real app's existing LevelDB folder (where the app will delete it as obsolete).
+pub fn is_unsafe_leveldb_decoy_path(path: &Path, manifest: &DecoyManifest) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !is_leveldb_managed_filename(name) {
+        return false;
+    }
+    path.parent()
+        .is_some_and(|dir| is_real_leveldb_dir(dir, manifest))
+}
+
+/// Remove previously planted, unchanged LevelDB-managed decoy files sitting inside real
+/// app LevelDB folders without ever touching real or modified files.
+///
+/// Returns `(deleted_unchanged_paths, untracked_modified_paths)`.
+pub fn cleanup_unsafe_leveldb_decoys(manifest: &mut DecoyManifest) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let snapshot_records: Vec<PlantedFile> = manifest.files.values().cloned().collect();
+    let mut deleted = Vec::new();
+    let mut preserved = Vec::new();
+
+    for rec in snapshot_records {
+        let path = PathBuf::from(&rec.path);
+        if !is_unsafe_leveldb_decoy_path(&path, manifest) {
+            continue;
+        }
+        if !path.exists() {
+            manifest.remove_by_path(&path);
+            deleted.push(path);
+            continue;
+        }
+        if crate::config::is_symlink_or_reparse(&path) {
+            manifest.remove_by_path(&path);
+            preserved.push(path);
+            continue;
+        }
+        let hash_matches = sha256_file(&path)
+            .map(|actual| actual == rec.sha256)
+            .unwrap_or(false);
+        if hash_matches {
+            if fs::remove_file(&path).is_ok() {
+                manifest.remove_by_path(&path);
+                deleted.push(path);
+            }
+        } else {
+            // Never delete a modified file; stop tracking so auto-restore leaves it alone.
+            manifest.remove_by_path(&path);
+            preserved.push(path);
+        }
+    }
+
+    (deleted, preserved)
 }
 
 /// True when a decoy imitates an installed app (so missing app markers mean "app is gone").
@@ -1005,7 +1116,25 @@ pub fn restore_missing_decoys(
             continue;
         }
 
+        // First filter out any LevelDB-managed file inside a real app's LevelDB folder so we
+        // never fight the app's obsolete-file cleanup loop or count it as a deletion.
+        let mut safe_missing = Vec::with_capacity(missing_files.len());
+        for pf in missing_files {
+            let target = PathBuf::from(&pf.path);
+            if is_unsafe_leveldb_decoy_path(&target, manifest) {
+                manifest.remove_by_path(&target);
+                summary.skipped_unsafe_leveldb.push(target);
+                summary.manifest_dirty = true;
+                continue;
+            }
+            safe_missing.push(pf);
+        }
+        if safe_missing.is_empty() {
+            continue;
+        }
+
         rec.deletions_today += 1;
+        let attempt_num = rec.deletions_today;
         summary.state_dirty = true;
 
         if rec.deletions_today >= MAX_AUTO_RESTORES_PER_DAY {
@@ -1017,7 +1146,7 @@ pub fn restore_missing_decoys(
         // Resolve text flags from the spec when available.
         let det = manager.detect_entry(entry, path_ctx);
         let mut restored_any = false;
-        for pf in missing_files {
+        for pf in safe_missing {
             let target = PathBuf::from(&pf.path);
             if fs::symlink_metadata(&target).is_ok() {
                 // Never overwrite an existing file or symlink.
@@ -1058,7 +1187,7 @@ pub fn restore_missing_decoys(
             drop(file);
             let digest = sha256_hex(&content);
             manifest.insert(PlantedFile {
-                decoy_id: pf.decoy_id,
+                decoy_id: pf.decoy_id.clone(),
                 role: pf.role,
                 path: pf.path,
                 sha256: digest,
@@ -1066,6 +1195,9 @@ pub fn restore_missing_decoys(
             });
             summary.manifest_dirty = true;
             summary.files_restored += 1;
+            summary
+                .restored_files
+                .push((decoy_id.clone(), target, attempt_num));
             restored_any = true;
         }
 
@@ -1185,6 +1317,10 @@ pub enum PlantFileOutcome {
     },
     /// Existing file is not tracked by FYPOS manifest; left untouched.
     SkippedExisting {
+        path: PathBuf,
+    },
+    /// Candidate is a LevelDB-managed filename inside an existing real app's LevelDB folder.
+    SkippedProtectedLevelDb {
         path: PathBuf,
     },
 }
@@ -1346,6 +1482,14 @@ impl DecoyManager {
                 }
                 // Never overwrite an existing user file or modified untracked file.
                 outcomes.push(PlantFileOutcome::SkippedExisting { path: file.path });
+                continue;
+            }
+
+            // Never plant a LevelDB-managed filename (e.g. 000005.ldb, 000003.log, CURRENT, LOCK,
+            // MANIFEST-*) inside an existing real app's LevelDB directory — LevelDB deletes
+            // obsolete files that are not listed in its manifest.
+            if is_unsafe_leveldb_decoy_path(&file.path, manifest) {
+                outcomes.push(PlantFileOutcome::SkippedProtectedLevelDb { path: file.path });
                 continue;
             }
 

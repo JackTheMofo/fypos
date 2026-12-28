@@ -1,11 +1,12 @@
 use fypos_core::{
     assess_suspicious_entry, assess_suspicious_entry_with_acl, build_icacls_reset_args,
     build_icacls_root_acl_args, build_takeown_args, can_always_allow_event,
-    check_windows_cmdline_len, classify_protection_state, collapse_duplicate_events,
-    collect_unnotified_startup_alerts, compute_background_startup_scan, decode_task_xml_bytes,
-    diff_baselines, event_display_program_label, extract_executable_path,
+    check_windows_cmdline_len, classify_protection_state, cleanup_unsafe_leveldb_decoys,
+    collapse_duplicate_events, collect_unnotified_startup_alerts, compute_background_startup_scan,
+    decode_task_xml_bytes, diff_baselines, event_display_program_label, extract_executable_path,
     format_unix_local, icacls_grants_standard_user_write, is_admin_only_missing_path_with_acl,
-    is_builtin_windows_task, is_trusted_fypos_task, is_unidentified_event, join_windows_args,
+    is_builtin_windows_task, is_leveldb_managed_filename, is_real_leveldb_dir,
+    is_trusted_fypos_task, is_unidentified_event, is_unsafe_leveldb_decoy_path, join_windows_args,
     list_startup_backups, merge_and_prune_baseline, merge_startup_scans,
     normalize_startup_exe_path, now_utc_iso8601, parse_lnk_shortcut, parse_utc_iso8601,
     quarantine_meta_path, quote_windows_arg, remove_entry_from_snapshots, restore_missing_decoys,
@@ -1207,6 +1208,9 @@ fn decoy_status_snapshot_and_command_round_trip() {
         updated_at: "2026-12-26T06:00:00Z".to_string(),
         entries,
         existing_untracked_paths: vec![r"c:\users\alice\password list.txt".to_string()],
+        protected_leveldb_paths: vec![
+            r"c:\users\alice\appdata\roaming\discord\local storage\leveldb\000005.ldb".to_string(),
+        ],
     };
     snap.save(&status_path).unwrap();
     assert_eq!(DecoyStatusSnapshot::load(&status_path).unwrap(), snap);
@@ -1704,4 +1708,236 @@ fn background_startup_scan_preserves_baseline_and_notifies_once_per_entry() {
     let npath = temp.path().join("startup_notify_state.json");
     notify_state.save(&npath).unwrap();
     assert_eq!(StartupNotifyState::load(&npath).unwrap(), notify_state);
+}
+
+#[test]
+fn real_leveldb_dirs_block_planting_restore_and_clean_up_unsafe_decoys() {
+    // 1. Filename classification.
+    for managed in [
+        "000005.ldb",
+        "000003.log",
+        "000012.sst",
+        "CURRENT",
+        "LOCK",
+        "LOG",
+        "LOG.old",
+        "MANIFEST-000001",
+    ] {
+        assert!(
+            is_leveldb_managed_filename(managed),
+            "expected LevelDB-managed: {managed}"
+        );
+    }
+    for non_managed in ["000000-1.ldb", "000000-40.ldb", "Local State", "passwords.txt"] {
+        assert!(
+            !is_leveldb_managed_filename(non_managed),
+            "expected NOT LevelDB-managed: {non_managed}"
+        );
+    }
+
+    // 2. Real app LevelDB folder (untracked CURRENT + LOCK + MANIFEST-000001).
+    let temp = TempDir::new().unwrap();
+    let app_dir = temp.path().join("discord");
+    let leveldb_dir = app_dir.join("Local Storage").join("leveldb");
+    fs::create_dir_all(&leveldb_dir).unwrap();
+    fs::write(leveldb_dir.join("CURRENT"), b"MANIFEST-000001\n").unwrap();
+    fs::write(leveldb_dir.join("LOCK"), b"").unwrap();
+    fs::write(leveldb_dir.join("MANIFEST-000001"), b"real-manifest").unwrap();
+    fs::write(app_dir.join("Local State"), b"real-local-state").unwrap();
+    let marker = temp.path().join("Update.exe");
+    fs::write(&marker, b"updater").unwrap();
+
+    let mut manifest = DecoyManifest::default();
+    assert!(is_real_leveldb_dir(&leveldb_dir, &manifest));
+
+    let ldb_path = leveldb_dir.join("000005.ldb");
+    let inner_path = leveldb_dir.join("000000-1.ldb");
+    assert!(is_unsafe_leveldb_decoy_path(&ldb_path, &manifest));
+    assert!(!is_unsafe_leveldb_decoy_path(&inner_path, &manifest));
+
+    let spec = DecoySpec {
+        decoys: vec![
+            DecoyEntry {
+                id: "discord".to_string(),
+                category: "Apps".to_string(),
+                kind: "decoy".to_string(),
+                default: true,
+                hideable: false,
+                first_in_line: false,
+                shared_sdk: false,
+                experimental: None,
+                root: None,
+                user_data: None,
+                inside: None,
+                within: None,
+                profiles: None,
+                profile_dir: None,
+                markers: vec![marker.to_string_lossy().to_string()],
+                hosts: vec![],
+                requires: vec![],
+                owners: vec![],
+                signer: None,
+                files: vec![
+                    DecoyFile {
+                        role: "discord-ldb".to_string(),
+                        audit: true,
+                        text: false,
+                        path: ldb_path.to_string_lossy().to_string(),
+                    },
+                    DecoyFile {
+                        role: "leveldb-current".to_string(),
+                        audit: true,
+                        text: false,
+                        path: leveldb_dir.join("CURRENT").to_string_lossy().to_string(),
+                    },
+                    DecoyFile {
+                        role: "empty".to_string(),
+                        audit: false,
+                        text: false,
+                        path: leveldb_dir.join("LOCK").to_string_lossy().to_string(),
+                    },
+                    DecoyFile {
+                        role: "discord-local-state".to_string(),
+                        audit: true,
+                        text: false,
+                        path: app_dir.join("Local State").to_string_lossy().to_string(),
+                    },
+                ],
+                registry: vec![],
+            },
+            DecoyEntry {
+                id: "inner-discord".to_string(),
+                category: "Apps".to_string(),
+                kind: "decoy".to_string(),
+                default: false,
+                hideable: false,
+                first_in_line: false,
+                shared_sdk: false,
+                experimental: Some("discord-inner-bait".to_string()),
+                root: None,
+                user_data: None,
+                inside: None,
+                within: None,
+                profiles: None,
+                profile_dir: None,
+                markers: vec![],
+                hosts: vec![marker.to_string_lossy().to_string()],
+                requires: vec![],
+                owners: vec![],
+                signer: None,
+                files: vec![DecoyFile {
+                    role: "discord-ldb".to_string(),
+                    audit: true,
+                    text: false,
+                    path: inner_path.to_string_lossy().to_string(),
+                }],
+                registry: vec![],
+            },
+        ],
+        ..DecoySpec::default()
+    };
+
+    let ctx = PathContext::with_env(std::collections::BTreeMap::<String, String>::new());
+    let manager = DecoyManager::new(spec.clone());
+
+    // 3. plant_decoy refuses 000005.ldb inside real LevelDB folder and leaves real files untouched.
+    let report = manager.plant_decoy("discord", &ctx, &mut manifest).unwrap();
+    assert!(!ldb_path.exists());
+    assert!(report
+        .outcomes
+        .iter()
+        .any(|o| matches!(o, PlantFileOutcome::SkippedProtectedLevelDb { .. })));
+    assert_eq!(
+        report
+            .outcomes
+            .iter()
+            .filter(|o| matches!(o, PlantFileOutcome::SkippedExisting { .. }))
+            .count(),
+        3
+    );
+
+    // Non-managed embedded bait 000000-1.ldb is still allowed.
+    let inner_report = manager
+        .plant_decoy("inner-discord", &ctx, &mut manifest)
+        .unwrap();
+    assert!(inner_path.exists());
+    assert!(inner_report
+        .outcomes
+        .iter()
+        .any(|o| matches!(o, PlantFileOutcome::Planted { .. })));
+
+    // 4. Simulate previously planted unchanged 000005.ldb + modified 000006.ldb -> cleanup removes
+    //    only unchanged 000005.ldb, preserves modified 000006.ldb, real files, and 000000-1.ldb.
+    let untouched_bytes = b"FYPOS_OLD_000005";
+    fs::write(&ldb_path, untouched_bytes).unwrap();
+    manifest.insert(fypos_core::PlantedFile {
+        decoy_id: "discord".to_string(),
+        role: "discord-ldb".to_string(),
+        path: ldb_path.to_string_lossy().to_string(),
+        sha256: sha256_hex(untouched_bytes),
+        planted_at: "2026-12-28T00:00:00Z".to_string(),
+    });
+    let mod_ldb = leveldb_dir.join("000006.ldb");
+    fs::write(&mod_ldb, b"REAL_MODIFIED_CONTENT").unwrap();
+    manifest.insert(fypos_core::PlantedFile {
+        decoy_id: "discord".to_string(),
+        role: "discord-ldb".to_string(),
+        path: mod_ldb.to_string_lossy().to_string(),
+        sha256: sha256_hex(b"ORIGINAL_FYPOS_BYTES"),
+        planted_at: "2026-12-28T00:00:00Z".to_string(),
+    });
+
+    let (deleted, preserved) = cleanup_unsafe_leveldb_decoys(&mut manifest);
+    assert_eq!(deleted, vec![ldb_path.clone()]);
+    assert_eq!(preserved, vec![mod_ldb.clone()]);
+    assert!(!ldb_path.exists());
+    assert!(mod_ldb.exists());
+    assert!(inner_path.exists());
+    assert!(leveldb_dir.join("CURRENT").exists());
+    assert!(leveldb_dir.join("LOCK").exists());
+
+    // 5. restore_missing_decoys drops a missing unsafe 000005.ldb instead of restoring it,
+    //    while still restoring a safe missing file (000000-1.ldb) and logging attempt number.
+    manifest.insert(fypos_core::PlantedFile {
+        decoy_id: "discord".to_string(),
+        role: "discord-ldb".to_string(),
+        path: ldb_path.to_string_lossy().to_string(),
+        sha256: sha256_hex(untouched_bytes),
+        planted_at: "2026-12-28T00:00:00Z".to_string(),
+    });
+    fs::remove_file(&inner_path).unwrap();
+    let mut rs = DecoyRestoreState::default();
+    let summary = restore_missing_decoys(&mut manifest, &spec, &ctx, &mut rs, "2026-12-28");
+    assert!(!ldb_path.exists(), "unsafe 000005.ldb must NOT be restored");
+    assert_eq!(summary.skipped_unsafe_leveldb, vec![ldb_path.clone()]);
+    assert!(manifest.get_by_path(&ldb_path).is_none());
+    assert!(inner_path.exists(), "non-managed 000000-1.ldb restores normally");
+    assert_eq!(
+        summary.restored_files,
+        vec![("inner-discord".to_string(), inner_path, 1)]
+    );
+
+    // 6. Purely FYPOS-owned LevelDB folder (all markers tracked in manifest) is NOT real.
+    let fake_ldb_dir = temp.path().join("fake_metamask_ldb");
+    fs::create_dir_all(&fake_ldb_dir).unwrap();
+    let fake_cur = fake_ldb_dir.join("CURRENT");
+    let fake_lock = fake_ldb_dir.join("LOCK");
+    fs::write(&fake_cur, b"MANIFEST-000001\n").unwrap();
+    fs::write(&fake_lock, b"").unwrap();
+    let mut fake_manifest = DecoyManifest::default();
+    fake_manifest.insert(fypos_core::PlantedFile {
+        decoy_id: "metamask".to_string(),
+        role: "leveldb-current".to_string(),
+        path: fake_cur.to_string_lossy().to_string(),
+        sha256: sha256_hex(b"MANIFEST-000001\n"),
+        planted_at: "2026-12-28T00:00:00Z".to_string(),
+    });
+    fake_manifest.insert(fypos_core::PlantedFile {
+        decoy_id: "metamask".to_string(),
+        role: "empty".to_string(),
+        path: fake_lock.to_string_lossy().to_string(),
+        sha256: sha256_hex(b""),
+        planted_at: "2026-12-28T00:00:00Z".to_string(),
+    });
+    assert!(!is_real_leveldb_dir(&fake_ldb_dir, &fake_manifest));
 }

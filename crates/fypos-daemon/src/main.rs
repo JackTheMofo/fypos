@@ -23,19 +23,20 @@ use fypos_core::config::{
     DECOY_MANIFEST_PATH, DECOY_STATUS_PATH, EVENTS_LOG_PATH, QUARANTINE_DIR,
 };
 use fypos_core::{
-    can_always_allow_event, collect_unnotified_startup_alerts, compute_background_startup_scan,
-    is_valid_sha256_hex, looks_like_absolute_windows_path, merge_startup_scans, normalize_exe_path,
-    now_local_date, now_utc_iso8601, quarantine_meta_path, remove_entry_from_snapshots,
-    restore_missing_decoys, restore_startup_backup, save_startup_backup,
-    scan_machine_startup_with_stats, scan_system_startup_with_stats, sha256_file, sha256_hex,
-    AllowedProgram, AllowedProgramFileStatus, AlwaysAllowRequest, Config, DaemonStatus,
-    DecoyCommand, DecoyCommandEnvelope, DecoyCommandResult, DecoyEntryStatus, DecoyManager,
-    DecoyManifest, DecoyRestoreState, DecoySpec, DecoyStatusSnapshot, EventAction, EventRecord,
-    LogStore, PathContext, PlantFileOutcome, QuarantineMetadata, RemoveOutcome, SelfCheckStatus,
+    can_always_allow_event, cleanup_unsafe_leveldb_decoys, collect_unnotified_startup_alerts,
+    compute_background_startup_scan, is_unsafe_leveldb_decoy_path, is_valid_sha256_hex,
+    looks_like_absolute_windows_path, merge_startup_scans, normalize_exe_path, now_local_date,
+    now_utc_iso8601, quarantine_meta_path, remove_entry_from_snapshots, restore_missing_decoys,
+    restore_startup_backup, save_startup_backup, scan_machine_startup_with_stats,
+    scan_system_startup_with_stats, sha256_file, sha256_hex, AllowedProgram,
+    AllowedProgramFileStatus, AlwaysAllowRequest, Config, DaemonStatus, DecoyCommand,
+    DecoyCommandEnvelope, DecoyCommandResult, DecoyEntryStatus, DecoyManager, DecoyManifest,
+    DecoyRestoreState, DecoySpec, DecoyStatusSnapshot, EventAction, EventRecord, LogStore,
+    PathContext, PlantFileOutcome, QuarantineMetadata, RemoveOutcome, SelfCheckStatus,
     StartupBackup, StartupBaseline, StartupDiff, StartupEntry, StartupNotifyState,
     StartupScanBundle, StartupScanRequest, VerifyOutcome, WhitelistSpec, DECOY_RESTORE_STATE_PATH,
-    SELF_CHECK_STATUS_PATH, STARTUP_BACKUP_DIR, STARTUP_BASELINE_PATH, STARTUP_DIFF_PATH,
-    STARTUP_NOTIFY_STATE_PATH,
+    MAX_AUTO_RESTORES_PER_DAY, SELF_CHECK_STATUS_PATH, STARTUP_BACKUP_DIR, STARTUP_BASELINE_PATH,
+    STARTUP_DIFF_PATH, STARTUP_NOTIFY_STATE_PATH,
 };
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -501,12 +502,20 @@ fn verify_all_decoys_to_status(
         );
     }
 
-    // Record candidate decoy paths that already exist as real user files (checked only by daemon).
+    // Record candidate decoy paths that already exist as real user files OR are LevelDB-managed
+    // names inside a real app's LevelDB directory (checked only by daemon).
     let mut existing_untracked = std::collections::BTreeSet::new();
+    let mut protected_leveldb = std::collections::BTreeSet::new();
     for det in manager.detect_all(path_ctx) {
         for f in det.resolved_files {
-            if manifest.get_by_path(&f.path).is_none() && f.path.exists() {
-                existing_untracked.insert(f.path.to_string_lossy().to_ascii_lowercase());
+            if manifest.get_by_path(&f.path).is_some() {
+                continue;
+            }
+            let norm = f.path.to_string_lossy().to_ascii_lowercase();
+            if f.path.exists() {
+                existing_untracked.insert(norm);
+            } else if is_unsafe_leveldb_decoy_path(&f.path, manifest) {
+                protected_leveldb.insert(norm);
             }
         }
     }
@@ -515,6 +524,7 @@ fn verify_all_decoys_to_status(
         updated_at: now,
         entries,
         existing_untracked_paths: existing_untracked.into_iter().collect(),
+        protected_leveldb_paths: protected_leveldb.into_iter().collect(),
     };
     snapshot.save(status_path)?;
     Ok(snapshot)
@@ -546,9 +556,15 @@ fn execute_decoy_command(
                 let skipped = report
                     .outcomes
                     .iter()
-                    .filter(|o| matches!(o, PlantFileOutcome::SkippedExisting { .. }))
+                    .filter(|o| {
+                        matches!(
+                            o,
+                            PlantFileOutcome::SkippedExisting { .. }
+                                | PlantFileOutcome::SkippedProtectedLevelDb { .. }
+                        )
+                    })
                     .count();
-                format!("Armed '{decoy_id}': created {planted} file(s), skipped {skipped} existing file(s).")
+                format!("Armed '{decoy_id}': created {planted} file(s), skipped {skipped} existing/protected file(s).")
             }
             DecoyCommand::ArmRecommended { decoy_ids } => {
                 let mut planted = 0usize;
@@ -558,14 +574,15 @@ fn execute_decoy_command(
                         for o in report.outcomes {
                             match o {
                                 PlantFileOutcome::Planted { .. } => planted += 1,
-                                PlantFileOutcome::SkippedExisting { .. } => skipped += 1,
+                                PlantFileOutcome::SkippedExisting { .. }
+                                | PlantFileOutcome::SkippedProtectedLevelDb { .. } => skipped += 1,
                                 PlantFileOutcome::AlreadyPlanted { .. } => {}
                             }
                         }
                     }
                 }
                 manifest.save(manifest_path)?;
-                format!("Armed recommended decoys: created {planted} file(s), skipped {skipped} existing real file(s).")
+                format!("Armed recommended decoys: created {planted} file(s), skipped {skipped} existing/protected file(s).")
             }
             DecoyCommand::Remove { decoy_id, force } => {
                 let report = manager.remove_decoy(decoy_id, &mut manifest, *force)?;
@@ -630,9 +647,15 @@ fn execute_decoy_command(
                 let skipped = report
                     .outcomes
                     .iter()
-                    .filter(|o| matches!(o, PlantFileOutcome::SkippedExisting { .. }))
+                    .filter(|o| {
+                        matches!(
+                            o,
+                            PlantFileOutcome::SkippedExisting { .. }
+                                | PlantFileOutcome::SkippedProtectedLevelDb { .. }
+                        )
+                    })
                     .count();
-                format!("Restored and kept '{decoy_id}' armed: created {planted} file(s), skipped {skipped} existing file(s).")
+                format!("Restored and kept '{decoy_id}' armed: created {planted} file(s), skipped {skipped} existing/protected file(s).")
             }
             DecoyCommand::VerifyAll => {
                 let snap =
@@ -2437,6 +2460,15 @@ fn run_event_loop(
             &mut restore_state,
             &today,
         );
+        for skipped_path in &summary.skipped_unsafe_leveldb {
+            log_daemon(
+                "INFO",
+                &format!(
+                    "Dropped unsafe LevelDB decoy from manifest (real app folder): {}",
+                    skipped_path.display()
+                ),
+            );
+        }
         if summary.manifest_dirty {
             if let Err(err) = manifest.save(manifest_path) {
                 tracing::warn!(%err, "failed to save manifest after decoy auto-restore");
@@ -2448,14 +2480,29 @@ fn run_event_loop(
             }
         }
         if summary.restored.is_empty() && summary.newly_paused.is_empty() {
-            return false;
+            return !summary.skipped_unsafe_leveldb.is_empty();
         }
         let log_store = LogStore::new(EVENTS_LOG_PATH);
         let notifier = notify::Notifier::new(cfg.notifications_enabled);
+        for (decoy_id, file_path, attempt) in &summary.restored_files {
+            log_daemon(
+                "INFO",
+                &format!(
+                    "Decoy restored (decoy={decoy_id}, attempt={attempt}/{MAX_AUTO_RESTORES_PER_DAY}, path={})",
+                    file_path.display()
+                ),
+            );
+        }
         for decoy_id in &summary.restored {
+            let first_path = summary
+                .restored_files
+                .iter()
+                .find(|(id, _, _)| id == decoy_id)
+                .map(|(_, p, _)| p.to_string_lossy().to_string())
+                .unwrap_or_default();
             let _ = log_store.append(&EventRecord {
                 timestamp: now_utc_iso8601(),
-                file_path: String::new(),
+                file_path: first_path,
                 sha256: None,
                 parent_process: Some(
                     "Restored a decoy you or a program deleted. To remove it for good, disarm it in FYPOS.".to_string(),
@@ -2470,6 +2517,12 @@ fn run_event_loop(
             notifier.notify_decoy_restored();
         }
         for decoy_id in &summary.newly_paused {
+            log_daemon(
+                "WARN",
+                &format!(
+                    "Decoy auto-restore paused after {MAX_AUTO_RESTORES_PER_DAY} deletions today (decoy={decoy_id})"
+                ),
+            );
             let _ = log_store.append(&EventRecord {
                 timestamp: now_utc_iso8601(),
                 file_path: String::new(),
@@ -2489,6 +2542,39 @@ fn run_event_loop(
         }
         true
     };
+
+    // Clean up any previously planted, unchanged LevelDB-managed decoy files inside real
+    // app folders (Discord, PTB, Canary, Atomic, browsers) without touching real/modified files.
+    if let Ok(mut manifest) = DecoyManifest::load(&runtime.manifest_path) {
+        let (deleted, preserved) = cleanup_unsafe_leveldb_decoys(&mut manifest);
+        if !deleted.is_empty() || !preserved.is_empty() {
+            for p in &deleted {
+                log_daemon(
+                    "INFO",
+                    &format!(
+                        "Cleaned up unsafe LevelDB decoy inside real app folder: {}",
+                        p.display()
+                    ),
+                );
+            }
+            for p in &preserved {
+                log_daemon(
+                    "WARN",
+                    &format!(
+                        "Untracked modified/symlink LevelDB file left untouched in real app folder: {}",
+                        p.display()
+                    ),
+                );
+            }
+            if let Err(err) = manifest.save(&runtime.manifest_path) {
+                log_daemon(
+                    "WARN",
+                    &format!("Failed to save manifest after LevelDB cleanup: {err:#}"),
+                );
+            }
+            runtime.reload_if_changed();
+        }
+    }
 
     // Process any commands queued before daemon start, restore missing armed decoys, and
     // publish initial decoy/allowed-program verification status (after ETW is already live).

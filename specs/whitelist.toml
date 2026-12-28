@@ -270,7 +270,7 @@ user_dirs = ["\\appdata\\local\\vivaldi\\application"]
 [[known_readers]]
 kind = "chat"
 name = "Discord"
-exes = ["discord.exe", "discordptb.exe", "discordcanary.exe"]
+exes = ["discord.exe", "discordptb.exe", "discordcanary.exe", "update.exe"]
 signer = "Discord"
 user_dirs = [
     "\\appdata\\local\\discord",

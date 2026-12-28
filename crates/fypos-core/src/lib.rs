@@ -20,12 +20,14 @@ pub use config::{
     MAX_WINDOWS_CMDLINE_CHARS, QUARANTINE_DIR, SELF_CHECK_STATUS_PATH,
 };
 pub use decoys::{
-    is_app_dependent_entry, lookup_steam_path, restore_missing_decoys, DecoyCommand,
-    DecoyCommandEnvelope, DecoyCommandResult, DecoyEntry, DecoyEntryStatus, DecoyFile,
-    DecoyManager, DecoyManifest, DecoyRegistryEntry, DecoyRestoreRecord, DecoyRestoreState,
-    DecoySpec, DecoyStatusSnapshot, DetectedDecoy, PathContext, PlantFileOutcome, PlantReport,
-    PlantedFile, RemoveOutcome, RemoveReport, RestoreMissingSummary, VerifyOutcome, VerifyReport,
-    WhitelistSpec, DECOY_RESTORE_STATE_PATH, MAX_AUTO_RESTORES_PER_DAY,
+    cleanup_unsafe_leveldb_decoys, is_app_dependent_entry, is_leveldb_managed_filename,
+    is_real_leveldb_dir, is_unsafe_leveldb_decoy_path, lookup_steam_path, restore_missing_decoys,
+    DecoyCommand, DecoyCommandEnvelope, DecoyCommandResult, DecoyEntry, DecoyEntryStatus,
+    DecoyFile, DecoyManager, DecoyManifest, DecoyRegistryEntry, DecoyRestoreRecord,
+    DecoyRestoreState, DecoySpec, DecoyStatusSnapshot, DetectedDecoy, PathContext,
+    PlantFileOutcome, PlantReport, PlantedFile, RemoveOutcome, RemoveReport, RestoreMissingSummary,
+    VerifyOutcome, VerifyReport, WhitelistSpec, DECOY_RESTORE_STATE_PATH,
+    MAX_AUTO_RESTORES_PER_DAY,
 };
 pub use log_store::{
     can_always_allow_event, collapse_duplicate_events, count_live_held_processes,
